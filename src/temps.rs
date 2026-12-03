@@ -12,6 +12,17 @@ fn plausible(t: f32) -> bool {
     (15.0..=115.0).contains(&t)
 }
 
+/// Apple Silicon exposes per-zone thermal *setpoints* as `Tf<digit>6` (e.g. `Tf16`
+/// for the CPU zone, `Tf26` for the GPU zone). On Apple M5 Ultra these are firmware
+/// targets, not measured die temperatures: they stay constant under load (73–88°C)
+/// and would otherwise dominate `hottest()` and drive a temperature curve to max.
+/// Other Mac generations may report live readings under these keys, so exclusion is
+/// opt-in via [`Temps::drop_zone_setpoints`] and gated on verified hardware.
+fn is_zone_setpoint(key: &str) -> bool {
+    let b = key.as_bytes();
+    b.len() == 4 && b[0] == b'T' && b[1] == b'f' && b[2].is_ascii_digit() && b[3] == b'6'
+}
+
 impl Temps {
     pub fn discover(smc: &Smc) -> Temps {
         let mut temps: HashMap<String, f32> = Default::default();
@@ -31,6 +42,16 @@ impl Temps {
         }
         let keys = temps.keys().cloned().collect();
         Temps { keys, temps }
+    }
+
+    /// Drop per-zone thermal setpoints (`Tf<digit>6`) from the sensor set.
+    ///
+    /// Only safe where these keys are firmware targets rather than measurements.
+    /// Verified on Apple M5 Ultra (`Mac17,15`); callers must gate this by hardware
+    /// and leave other models on the default `discover` behaviour.
+    pub fn drop_zone_setpoints(&mut self) {
+        self.keys.retain(|k| !is_zone_setpoint(k));
+        self.temps.retain(|k, _| !is_zone_setpoint(k));
     }
 
     pub fn avg(&self) -> f32 {
@@ -72,6 +93,36 @@ mod tests {
             keys: vec!["TC0P".into(), "TG0P".into()],
             temps: HashMap::from([("TC0P".into(), 40.0), ("TG0P".into(), 80.0)]),
         }
+    }
+
+    #[test]
+    fn zone_setpoints_are_not_sensors() {
+        for k in ["Tf06", "Tf16", "Tf26", "Tf36", "Tf96"] {
+            assert!(is_zone_setpoint(k), "{k} should be excluded");
+        }
+        for k in ["Tf04", "Tf14", "Tf34", "Tf68", "TfC8", "TfCB", "TC0P"] {
+            assert!(!is_zone_setpoint(k), "{k} is a live sensor and must be kept");
+        }
+    }
+
+    #[test]
+    fn drop_zone_setpoints_is_opt_in() {
+        let mut t = Temps {
+            keys: vec!["Tf16".into(), "Tf14".into(), "TCMb".into()],
+            temps: HashMap::from([
+                ("Tf16".into(), 80.28),
+                ("Tf14".into(), 69.0),
+                ("TCMb".into(), 61.0),
+            ]),
+        };
+        // Default discover behaviour keeps every plausible sensor.
+        assert_eq!(t.sensor_count(), 3);
+        t.drop_zone_setpoints();
+        assert_eq!(t.sensor_count(), 2);
+        assert!(!t.temps.contains_key("Tf16"));
+        assert!(!t.keys.contains(&"Tf16".to_string()));
+        assert!(t.temps.contains_key("Tf14"));
+        assert!(t.temps.contains_key("TCMb"));
     }
 
     #[test]

@@ -10,24 +10,43 @@ mod ui;
 
 use macfan::{control, curve, fan, smc, temps};
 
-fn model_name() -> String {
-    let chip = std::process::Command::new("sysctl")
-        .args(["-n", "machdep.cpu.brand_string"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
-    let model = std::process::Command::new("sysctl")
-        .args(["-n", "hw.model"])
+fn sysctl(key: &str) -> Option<String> {
+    std::process::Command::new("sysctl")
+        .args(["-n", key])
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Mac".into());
-    match chip {
-        Some(chip) => format!("{model} · {chip}"),
-        None => model,
+}
+
+fn chip_name() -> Option<String> {
+    sysctl("machdep.cpu.brand_string")
+}
+
+fn model_id() -> String {
+    sysctl("hw.model").unwrap_or_else(|| "Mac".into())
+}
+
+fn model_name() -> String {
+    match chip_name() {
+        Some(chip) => format!("{} · {chip}", model_id()),
+        None => model_id(),
     }
+}
+
+/// Hardware gate for the `Tf<digit>6` zone-setpoint exclusion. Verified only on
+/// Apple M5 Ultra (`Mac17,15`); all other Macs keep the default sensor set.
+fn chip_needs_setpoint_filter(chip: &str) -> bool {
+    chip.trim().eq_ignore_ascii_case("Apple M5 Ultra")
+}
+
+/// Discover temperature sensors, applying the setpoint exclusion only on verified hardware.
+fn temps_for(smc: &smc::Smc) -> temps::Temps {
+    let mut temps = temps::Temps::discover(smc);
+    if chip_name().is_some_and(|chip| chip_needs_setpoint_filter(&chip)) {
+        temps.drop_zone_setpoints();
+    }
+    temps
 }
 
 fn print_help() {
@@ -140,7 +159,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         Action::List => {
             println!("discovering sensors…");
-            let temps = temps::Temps::discover(&smc);
+            let temps = temps_for(&smc);
             println!("{}", model_name());
             println!();
             for fan in &fans {
@@ -166,7 +185,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Action::Tui(curve) => {
-            let temps = temps::Temps::discover(&smc);
+            let temps = temps_for(&smc);
             let controller = control::Controller::spawn(fans.clone())?;
             let mut terminal = ratatui::init();
             let _ = execute!(std::io::stdout(), EnableMouseCapture);
@@ -237,5 +256,25 @@ mod tests {
         assert!(parse_args(&s(&["--list", "--auto"])).is_err());
         assert!(parse_args(&s(&["--list", "--curve"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn m5_ultra_gate() {
+        assert!(chip_needs_setpoint_filter("Apple M5 Ultra"));
+        assert!(chip_needs_setpoint_filter("  apple m5 ultra\n"));
+        for other in [
+            "Apple M3 Pro",
+            "Apple M4 Max",
+            "Apple M5 Max",
+            "Apple M5 Pro",
+            "Apple M1",
+            "Intel Core i9",
+            "",
+        ] {
+            assert!(
+                !chip_needs_setpoint_filter(other),
+                "{other} must keep the default sensor set"
+            );
+        }
     }
 }
