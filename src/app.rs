@@ -44,6 +44,10 @@ pub struct App {
     pub plot: Cell<Geometry>,
     pub selected_point: Option<usize>,
     pub dragging: bool,
+    /// When set, mouse input on the curve plot is ignored (keyboard edits still work).
+    pub locked: bool,
+    /// The `?` key menu is open.
+    pub show_help: bool,
     pub hover: Option<usize>,
     pub cursor: Option<(f32, f32)>,
     undo: Vec<Curve>,
@@ -86,6 +90,8 @@ impl App {
             plot: Cell::new(Geometry::default()),
             selected_point: None,
             dragging: false,
+            locked: false,
+            show_help: false,
             hover: None,
             cursor: None,
             undo: Vec::new(),
@@ -217,6 +223,9 @@ impl App {
             self.on_curve_input_key(key);
             return false;
         }
+        if self.show_help {
+            return handle_help_key(key.code, &mut self.show_help, &mut self.keep_on_exit);
+        }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => return true,
@@ -244,6 +253,8 @@ impl App {
                 self.curve_input = Some(self.curve.to_input_string());
                 self.status = None;
             }
+            KeyCode::Char('x') => self.toggle_lock(),
+            KeyCode::Char('?') => self.open_help(),
             KeyCode::Char('u') => self.undo(),
             KeyCode::Char('D') => self.reset_curve(),
             KeyCode::Char('a') => self.all_auto(),
@@ -272,7 +283,7 @@ impl App {
 
     fn on_mouse(&mut self, m: MouseEvent) {
         let geo = self.plot.get();
-        if self.curve_input.is_some() || !geo.is_usable() {
+        if self.curve_input.is_some() || self.show_help || !geo.is_usable() {
             self.hover = None;
             self.cursor = None;
             return;
@@ -280,6 +291,9 @@ impl App {
         let inside = geo.contains(m.column, m.row);
         self.cursor = inside.then(|| geo.data(m.column, m.row));
         self.hover = if inside { self.point_at(m.column, m.row) } else { None };
+        if self.locked {
+            return;
+        }
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) if inside => {
                 let origin = self.curve.clone();
@@ -329,6 +343,20 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Locks or unlocks mouse editing of the curve. Locking mid-drag ends the drag where
+    /// the point currently sits.
+    fn toggle_lock(&mut self) {
+        if toggle_lock_step(&mut self.locked, &mut self.dragging) {
+            self.end_drag();
+        }
+    }
+
+    fn open_help(&mut self) {
+        if open_help_step(&mut self.show_help, &mut self.dragging) {
+            self.end_drag();
         }
     }
 
@@ -524,6 +552,92 @@ impl App {
             let rpm = self.fans[i].max;
             self.desired[i] = Some(rpm);
             self.controller.send(Cmd::SetTarget { index: i, rpm });
+        }
+    }
+}
+
+fn handle_help_key(code: KeyCode, show_help: &mut bool, keep_on_exit: &mut bool) -> bool {
+    match code {
+        KeyCode::Char('?') | KeyCode::Esc => *show_help = false,
+        KeyCode::Char('q') => return true,
+        KeyCode::Char('Q') => {
+            *keep_on_exit = true;
+            return true;
+        }
+        _ => {}
+    }
+    false
+}
+
+fn toggle_lock_step(locked: &mut bool, dragging: &mut bool) -> bool {
+    *locked = !*locked;
+    if *locked && *dragging {
+        *dragging = false;
+        return true;
+    }
+    false
+}
+
+fn open_help_step(show_help: &mut bool, dragging: &mut bool) -> bool {
+    *show_help = true;
+    std::mem::take(dragging)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_lock_ends_active_drag() {
+        let (mut locked, mut dragging) = (false, true);
+        assert!(toggle_lock_step(&mut locked, &mut dragging));
+        assert!(locked);
+        assert!(!dragging);
+
+        // Unlocking never triggers drag termination.
+        assert!(!toggle_lock_step(&mut locked, &mut dragging));
+        assert!(!locked);
+
+        // Locking when idle does not trigger drag termination.
+        assert!(!toggle_lock_step(&mut locked, &mut dragging));
+        assert!(locked);
+    }
+
+    #[test]
+    fn open_help_ends_active_drag() {
+        let (mut show_help, mut dragging) = (false, true);
+        assert!(open_help_step(&mut show_help, &mut dragging));
+        assert!(show_help);
+        assert!(!dragging);
+
+        show_help = false;
+        assert!(!open_help_step(&mut show_help, &mut dragging));
+        assert!(show_help);
+    }
+
+    #[test]
+    fn help_modal_key_handling() {
+        for close in [KeyCode::Char('?'), KeyCode::Esc] {
+            let (mut show_help, mut keep) = (true, false);
+            assert!(!handle_help_key(close, &mut show_help, &mut keep));
+            assert!(!show_help);
+            assert!(!keep);
+        }
+
+        let (mut show_help, mut keep) = (true, false);
+        assert!(handle_help_key(KeyCode::Char('q'), &mut show_help, &mut keep));
+        assert!(!keep);
+
+        let (mut show_help, mut keep) = (true, false);
+        assert!(handle_help_key(KeyCode::Char('Q'), &mut show_help, &mut keep));
+        assert!(keep);
+
+        for ignored in [KeyCode::Char('x'), KeyCode::Char('a'), KeyCode::Char('f'), KeyCode::Enter]
+        {
+            let (mut show_help, mut keep) = (true, false);
+            assert!(!handle_help_key(ignored, &mut show_help, &mut keep));
+            assert!(show_help);
+            assert!(!keep);
         }
     }
 }

@@ -63,8 +63,9 @@ fn print_help() {
     println!("  -V, --version   print version, then exit");
     println!();
     println!("TUI keys: ↑↓ select fan, ←→ ±100 RPM, shift←→ ±500, m manual/auto,");
-    println!("          c toggle curve, C edit curve (or edit it on the plot with the mouse; u undo, D reset), a all auto, f full blast,");
-    println!("          space toggle linked fans, q quit (restores auto), Q quit keeping settings");
+    println!("          c toggle curve, C edit curve (or edit it on the plot with the mouse; u undo, D reset, x lock),");
+    println!("          a all auto, f full blast, space toggle linked fans, ? help,");
+    println!("          q quit (restores auto), Q quit keeping settings");
 }
 
 #[derive(Debug, PartialEq)]
