@@ -51,7 +51,9 @@ Built and tested on an Apple Silicon MacBook Pro (M3 Pro, `Mac15,7`) running mac
 | MacBook Pro M3 Pro (`Mac15,7`), macOS 26 | ✅ developed & tested on this machine |
 | Other M3 / M4 Macs with fans | ✅ expected to work (same `Ftst` unlock path) |
 | M1 / M2 Macs with fans | ✅ expected to work (direct mode write, no unlock needed) |
-| M5 Macs | ✅ verified on a MacBook Pro M5 Max (`Mac17,11`), macOS 27 — uses the lowercase `F0md` key, no unlock needed |
+| MacBook Pro M5 Max (`Mac17,11`), macOS 27 | ✅ verified on hardware (lowercase `F0md` key, no unlock needed) |
+| Apple M5 Ultra (`Mac17,15`), macOS 27 | ✅ verified on hardware (lowercase `F0md` key, no `Ftst`; `Tf`-setpoint filtering validated) |
+| Other M5 Macs with fans | ✅ expected to work (same lowercase `F0md` path, no unlock needed) |
 | Intel Macs | ⚠️ untested — the Intel paths (`fpe2` fixed-point encoding, `FS!` force bitmask, `F0ID` fan names) are implemented but have not been run on real hardware |
 | Fanless Macs (MacBook Air) | ❌ nothing to control; macfan exits with a clear message |
 
@@ -128,6 +130,12 @@ Each refresh excludes failed or invalid readings and retries previously discover
 sensors. `sensor_count()` counts current readings, `avg()` returns `0.0` when
 empty, and `hottest()` returns `None`. The TUI and `--list` display aggregates;
 individual readings are available through the library.
+
+On Apple M5 Ultra (`Mac17,15`) the `Tf<digit>6` keys are per-zone thermal
+*setpoints*, not measurements: they hold constant under load and would otherwise
+dominate `hottest()` and drive a curve to maximum RPM. `Temps::drop_zone_setpoints()`
+excludes them from `avg()`/`hottest()`. The CLI applies this automatically on that
+model only; other Macs keep the default sensor set, so their behaviour is unchanged.
 
 ## Usage
 
