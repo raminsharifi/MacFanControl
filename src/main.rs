@@ -34,10 +34,13 @@ fn model_name() -> String {
     }
 }
 
-/// Hardware gate for the `Tf<digit>6` zone-setpoint exclusion. Verified only on
-/// Apple M5 Ultra (`Mac17,15`); all other Macs keep the default sensor set.
+/// Hardware gate for the `Tf<digit>6` zone-setpoint exclusion. Verified on Apple M5 Ultra
+/// (`Mac17,15`) and Apple M5 Max (`Mac17,11`); all other Macs keep the default sensor set.
 fn chip_needs_setpoint_filter(chip: &str) -> bool {
-    chip.trim().eq_ignore_ascii_case("Apple M5 Ultra")
+    let chip = chip.trim();
+    ["Apple M5 Ultra", "Apple M5 Max"]
+        .iter()
+        .any(|c| chip.eq_ignore_ascii_case(c))
 }
 
 /// Discover temperature sensors, applying the setpoint exclusion only on verified hardware.
@@ -260,13 +263,14 @@ mod tests {
     }
 
     #[test]
-    fn m5_ultra_gate() {
+    fn m5_ultra_and_max_gate() {
         assert!(chip_needs_setpoint_filter("Apple M5 Ultra"));
         assert!(chip_needs_setpoint_filter("  apple m5 ultra\n"));
+        assert!(chip_needs_setpoint_filter("Apple M5 Max"));
+        assert!(chip_needs_setpoint_filter("  apple m5 max\n"));
         for other in [
             "Apple M3 Pro",
             "Apple M4 Max",
-            "Apple M5 Max",
             "Apple M5 Pro",
             "Apple M1",
             "Intel Core i9",
