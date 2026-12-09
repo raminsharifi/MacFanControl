@@ -293,14 +293,16 @@ const FILL_ACTIVE: Color = Color::Rgb(44, 26, 46);
 const Y_GUTTER: u16 = 5;
 
 fn draw_curve_plot(frame: &mut Frame, area: Rect, app: &App) {
+    let hint = if app.locked {
+        " locked — press x to unlock · u undo · D reset "
+    } else {
+        " drag point · click add · right-click delete · scroll ±1% · u undo · D reset · x lock "
+    };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(if app.dragging { ACCENT } else { DIM }))
         .title(plot_title(app))
-        .title_bottom(Line::from(Span::styled(
-            " drag point · click add · right-click delete · scroll ±1% · u undo · D reset · x lock ",
-            Style::new().fg(DIM),
-        )));
+        .title_bottom(Line::from(Span::styled(hint, Style::new().fg(DIM))));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -334,6 +336,9 @@ fn plot_title(app: &App) -> Line<'static> {
         spans.push(Span::styled(" inactive — press c to apply ", Style::new().fg(DIM).italic()));
     }
     if app.locked {
+        if app.curve_active {
+            spans.push(Span::raw(" "));
+        }
         spans.push(Span::styled(" LOCKED ", Style::new().fg(Color::Black).bg(WARM).bold()));
     }
     let focus = if app.dragging { app.selected_point } else { app.hover.or(app.selected_point) };
@@ -504,51 +509,83 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
-/// Every key, shown in the `?` menu and (joined) in the footer.
-const KEYS: &[(&str, &str)] = &[
-    ("↑↓", "select fan"),
-    ("←→", "target ±100 RPM"),
-    ("⇧←→", "target ±500 RPM"),
-    ("m", "manual / auto"),
-    ("c", "toggle curve"),
-    ("C", "edit curve as text"),
-    ("u", "undo curve edit"),
-    ("D", "reset curve"),
-    ("x", "lock curve plot"),
-    ("a", "all fans auto"),
-    ("f", "full blast"),
-    ("space", "link fans"),
-    ("r", "refresh"),
-    ("q", "quit (fans restore)"),
-    ("Q", "quit, keep settings"),
-    ("?", "this menu"),
+struct KeyHint {
+    key: &'static str,
+    footer: Option<&'static str>,
+    help: &'static str,
+}
+
+/// Keybindings shown in the `?` help overlay and (in compact form) in the footer.
+const KEYS: &[KeyHint] = &[
+    KeyHint { key: "↑↓", footer: Some("↑↓ select"), help: "select fan" },
+    KeyHint { key: "←→", footer: Some("←→ ±100"), help: "target ±100 RPM" },
+    KeyHint { key: "⇧←→", footer: Some("⇧←→ ±500"), help: "target ±500 RPM" },
+    KeyHint { key: "m", footer: Some("m manual/auto"), help: "manual / auto" },
+    KeyHint { key: "c", footer: Some("c curve"), help: "toggle curve" },
+    KeyHint { key: "C", footer: Some("C edit curve"), help: "edit curve as text" },
+    KeyHint { key: "u", footer: Some("u undo"), help: "undo curve edit" },
+    KeyHint { key: "D", footer: Some("D reset"), help: "reset curve" },
+    KeyHint { key: "x", footer: Some("x lock"), help: "lock curve plot" },
+    KeyHint { key: "a", footer: Some("a all auto"), help: "all fans auto" },
+    KeyHint { key: "f", footer: Some("f full blast"), help: "full blast" },
+    KeyHint { key: "space", footer: Some("space link"), help: "link fans" },
+    KeyHint { key: "r", footer: Some("r refresh"), help: "refresh" },
+    KeyHint { key: "q / Esc", footer: Some("q quit"), help: "quit (fans restore)" },
+    KeyHint { key: "Q", footer: Some("Q keep"), help: "quit, keep settings" },
+    KeyHint { key: "?", footer: None, help: "this menu" },
+];
+
+const MOUSE: &[(&str, &str)] = &[
+    ("drag", "move curve point"),
+    ("click", "add curve point"),
+    ("right-click", "delete curve point"),
+    ("scroll", "nudge point ±1%"),
 ];
 
 const HELP_HINT: &str = " ? help ";
 
-/// Cuts `s` to at most `width` characters, ending with `…` when it had to cut.
-fn fit(s: &str, width: usize) -> String {
-    if s.chars().count() <= width {
-        return s.to_string();
-    }
-    if width == 0 {
+/// Joins `items` with `"   "` (prefixed with `" "`) within `width` columns, dropping trailing
+/// items at item boundaries and appending `…` when any item is omitted.
+fn fit_items<'a>(items: impl IntoIterator<Item = &'a str>, width: usize) -> String {
+    let items: Vec<&str> = items.into_iter().collect();
+    if width == 0 || items.is_empty() {
         return String::new();
     }
-    let mut out: String = s.chars().take(width - 1).collect();
-    out.push('…');
-    out
+    let sep = "   ";
+    let sep_w = sep.chars().count();
+    let total = 1
+        + items.iter().map(|s| s.chars().count()).sum::<usize>()
+        + sep_w * items.len().saturating_sub(1);
+    if total <= width {
+        return format!(" {}", items.join(sep));
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for item in items {
+        let item_w = item.chars().count();
+        let (prefix, prefix_w) = if out.is_empty() { (" ", 1) } else { (sep, sep_w) };
+        if used + prefix_w + item_w + 2 <= width {
+            out.push_str(prefix);
+            out.push_str(item);
+            used += prefix_w + item_w;
+        } else {
+            break;
+        }
+    }
+    if out.is_empty() {
+        "…".into()
+    } else {
+        out.push_str(" …");
+        out
+    }
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect) {
     let hint_width = HELP_HINT.chars().count() as u16;
-    let [keys, hint] =
-        Layout::horizontal([Constraint::Min(0), Constraint::Length(hint_width)]).areas(area);
-    let joined = KEYS
-        .iter()
-        .map(|(k, d)| format!("{k} {d}"))
-        .collect::<Vec<_>>()
-        .join("   ");
-    let text = fit(&format!(" {joined}"), keys.width as usize);
+    let [keys, hint] = Layout::horizontal([Constraint::Min(0), Constraint::Length(hint_width)])
+        .spacing(1)
+        .areas(area);
+    let text = fit_items(KEYS.iter().filter_map(|k| k.footer), keys.width as usize);
     frame.render_widget(Paragraph::new(Span::styled(text, Style::new().fg(DIM))), keys);
     frame.render_widget(
         Paragraph::new(Span::styled(HELP_HINT, Style::new().fg(Color::Black).bg(ACCENT).bold())),
@@ -556,18 +593,25 @@ fn draw_footer(frame: &mut Frame, area: Rect) {
     );
 }
 
-/// Centered key list over the UI, drawn last so it covers the panels below it.
+/// Centered help overlay over the UI, drawn last so it covers the panels below it.
 fn draw_help_menu(frame: &mut Frame, screen: Rect) {
-    let lines: Vec<Line> = KEYS
+    let mut lines: Vec<Line> = KEYS
         .iter()
-        .map(|(k, d)| {
+        .map(|k| {
             Line::from(vec![
-                Span::styled(format!(" {k:<7}"), Style::new().fg(ACCENT).bold()),
-                Span::raw(*d),
+                Span::styled(format!(" {:<12}", k.key), Style::new().fg(ACCENT).bold()),
+                Span::raw(k.help),
             ])
         })
         .collect();
-    let width = 36.min(screen.width);
+    lines.push(Line::from(Span::styled(" ── curve plot (mouse) ──", Style::new().fg(DIM))));
+    lines.extend(MOUSE.iter().map(|(action, desc)| {
+        Line::from(vec![
+            Span::styled(format!(" {action:<12}"), Style::new().fg(ACCENT).bold()),
+            Span::raw(*desc),
+        ])
+    }));
+    let width = 38.min(screen.width);
     let height = (lines.len() as u16 + 2).min(screen.height);
     let area = Rect {
         x: screen.x + (screen.width - width) / 2,
@@ -576,9 +620,82 @@ fn draw_help_menu(frame: &mut Frame, screen: Rect) {
         height,
     };
     frame.render_widget(Clear, area);
+    let title = Line::from(vec![
+        Span::styled(" help ", Style::new().fg(Color::White).bold()),
+        Span::styled("· ? or Esc to close ", Style::new().fg(DIM)),
+    ]);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
-        .title(" keys · ? or esc to close ");
+        .title(title);
     frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn row_text(term: &Terminal<TestBackend>, y: u16) -> String {
+        let buf = term.backend().buffer();
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    #[test]
+    fn fit_items_truncates_at_item_boundaries() {
+        let items = ["↑↓ select", "←→ ±100", "m manual/auto", "q quit"];
+        assert_eq!(fit_items(items, 0), "");
+        assert_eq!(fit_items(items, 1), "…");
+        assert_eq!(fit_items(items, 5), "…");
+
+        // Exact fit for all items: no ellipsis.
+        let full = " ↑↓ select   ←→ ±100   m manual/auto   q quit";
+        assert_eq!(fit_items(items, full.chars().count()), full);
+
+        // One column shorter drops the whole last item instead of cutting mid-word.
+        let truncated = fit_items(items, full.chars().count() - 1);
+        assert_eq!(truncated, " ↑↓ select   ←→ ±100   m manual/auto …");
+        assert!(truncated.chars().count() < full.chars().count());
+
+        // Narrow window stops cleanly after the first item.
+        assert_eq!(fit_items(items, 20), " ↑↓ select …");
+    }
+
+    #[test]
+    fn footer_pins_help_hint_with_gap_and_no_duplicate_question_mark() {
+        let mut wide = Terminal::new(TestBackend::new(200, 1)).unwrap();
+        wide.draw(|f| draw_footer(f, f.area())).unwrap();
+        let line = row_text(&wide, 0);
+        assert!(line.ends_with(HELP_HINT), "wide footer: {line:?}");
+        assert!(line.contains("Q keep"), "wide footer missing Q keep: {line:?}");
+        assert!(!line.contains('…'), "wide footer unexpectedly truncated: {line:?}");
+        assert_eq!(line.matches('?').count(), 1, "duplicate ? in footer: {line:?}");
+
+        let mut narrow = Terminal::new(TestBackend::new(80, 1)).unwrap();
+        narrow.draw(|f| draw_footer(f, f.area())).unwrap();
+        let line = row_text(&narrow, 0);
+        assert!(line.ends_with("  ? help "), "expected gap before help hint: {line:?}");
+        assert!(line.contains("c curve …"), "narrow footer should cut cleanly: {line:?}");
+
+        // Tiny terminal does not panic.
+        let mut tiny = Terminal::new(TestBackend::new(6, 1)).unwrap();
+        tiny.draw(|f| draw_footer(f, f.area())).unwrap();
+    }
+
+    #[test]
+    fn help_menu_lists_keys_and_mouse_actions() {
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| draw_help_menu(f, f.area())).unwrap();
+        let screen: String = (0..24).map(|y| row_text(&term, y)).collect::<Vec<_>>().join("\n");
+        assert!(screen.contains("help · ? or Esc to close"));
+        assert!(screen.contains("q / Esc"));
+        assert!(screen.contains("lock curve plot"));
+        assert!(screen.contains("right-click"));
+        assert!(screen.contains("nudge point ±1%"));
+
+        // Tiny terminal does not panic.
+        let mut tiny = Terminal::new(TestBackend::new(10, 5)).unwrap();
+        tiny.draw(|f| draw_help_menu(f, f.area())).unwrap();
+    }
 }
