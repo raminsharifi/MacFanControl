@@ -46,6 +46,8 @@ pub struct App {
     pub dragging: bool,
     /// When set, mouse input on the curve plot is ignored (keyboard edits still work).
     pub locked: bool,
+    /// The `?` key menu is open.
+    pub show_help: bool,
     pub hover: Option<usize>,
     pub cursor: Option<(f32, f32)>,
     undo: Vec<Curve>,
@@ -89,6 +91,7 @@ impl App {
             selected_point: None,
             dragging: false,
             locked: false,
+            show_help: false,
             hover: None,
             cursor: None,
             undo: Vec::new(),
@@ -220,6 +223,14 @@ impl App {
             self.on_curve_input_key(key);
             return false;
         }
+        if self.show_help {
+            match key.code {
+                KeyCode::Char('?') | KeyCode::Esc => self.show_help = false,
+                KeyCode::Char('q') => return true,
+                _ => {}
+            }
+            return false;
+        }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => return true,
@@ -248,6 +259,7 @@ impl App {
                 self.status = None;
             }
             KeyCode::Char('x') => self.toggle_lock(),
+            KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('u') => self.undo(),
             KeyCode::Char('D') => self.reset_curve(),
             KeyCode::Char('a') => self.all_auto(),
@@ -276,7 +288,7 @@ impl App {
 
     fn on_mouse(&mut self, m: MouseEvent) {
         let geo = self.plot.get();
-        if self.curve_input.is_some() || !geo.is_usable() {
+        if self.curve_input.is_some() || self.show_help || !geo.is_usable() {
             self.hover = None;
             self.cursor = None;
             return;

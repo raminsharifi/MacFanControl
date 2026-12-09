@@ -194,6 +194,7 @@ Mac15,7 · Apple M3 Pro
 | `u` / `D` | undo the last curve edit / reset the curve to the default |
 | `x` | lock the curve plot: mouse clicks, drags, scrolls and right-clicks are ignored until you press `x` again (keyboard edits still work) |
 | `a` | all fans back to automatic |
+| `?` | open the key menu (`?` or `Esc` closes it) |
 | `f` | full blast (pin at hardware max) |
 | `space` | toggle linked mode (apply changes to all fans vs. just the selected one) |
 | `r` | force an immediate refresh |

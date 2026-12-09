@@ -4,7 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::symbols::Marker;
 use ratatui::widgets::canvas::{Canvas, Line as CanvasLine};
-use ratatui::widgets::{Block, BorderType, Gauge, Paragraph, Sparkline};
+use ratatui::widgets::{Block, BorderType, Clear, Gauge, Paragraph, Sparkline};
 
 use crate::app::App;
 use crate::fan::{Fan, FanMode};
@@ -75,7 +75,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
         next += 1;
     }
     draw_status(frame, areas[next], app);
-    draw_help(frame, areas[next + 1]);
+    draw_footer(frame, areas[next + 1]);
+    if app.show_help {
+        draw_help_menu(frame, frame.area());
+    }
 }
 
 fn draw_title(frame: &mut Frame, area: Rect, app: &App) {
@@ -501,10 +504,81 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
-fn draw_help(frame: &mut Frame, area: Rect) {
-    let help = Line::from(Span::styled(
-        " ↑↓ select   ←→ ±100   ⇧←→ ±500   m manual/auto   c curve   C edit curve   u undo curve   x lock curve   a all auto   f full blast   space link   q quit   Q keep",
-        Style::new().fg(DIM),
-    ));
-    frame.render_widget(Paragraph::new(help), area);
+/// Every key, shown in the `?` menu and (joined) in the footer.
+const KEYS: &[(&str, &str)] = &[
+    ("↑↓", "select fan"),
+    ("←→", "target ±100 RPM"),
+    ("⇧←→", "target ±500 RPM"),
+    ("m", "manual / auto"),
+    ("c", "toggle curve"),
+    ("C", "edit curve as text"),
+    ("u", "undo curve edit"),
+    ("D", "reset curve"),
+    ("x", "lock curve plot"),
+    ("a", "all fans auto"),
+    ("f", "full blast"),
+    ("space", "link fans"),
+    ("r", "refresh"),
+    ("q", "quit (fans restore)"),
+    ("Q", "quit, keep settings"),
+    ("?", "this menu"),
+];
+
+const HELP_HINT: &str = " ? help ";
+
+/// Cuts `s` to at most `width` characters, ending with `…` when it had to cut.
+fn fit(s: &str, width: usize) -> String {
+    if s.chars().count() <= width {
+        return s.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut out: String = s.chars().take(width - 1).collect();
+    out.push('…');
+    out
+}
+
+fn draw_footer(frame: &mut Frame, area: Rect) {
+    let hint_width = HELP_HINT.chars().count() as u16;
+    let [keys, hint] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(hint_width)]).areas(area);
+    let joined = KEYS
+        .iter()
+        .map(|(k, d)| format!("{k} {d}"))
+        .collect::<Vec<_>>()
+        .join("   ");
+    let text = fit(&format!(" {joined}"), keys.width as usize);
+    frame.render_widget(Paragraph::new(Span::styled(text, Style::new().fg(DIM))), keys);
+    frame.render_widget(
+        Paragraph::new(Span::styled(HELP_HINT, Style::new().fg(Color::Black).bg(ACCENT).bold())),
+        hint,
+    );
+}
+
+/// Centered key list over the UI, drawn last so it covers the panels below it.
+fn draw_help_menu(frame: &mut Frame, screen: Rect) {
+    let lines: Vec<Line> = KEYS
+        .iter()
+        .map(|(k, d)| {
+            Line::from(vec![
+                Span::styled(format!(" {k:<7}"), Style::new().fg(ACCENT).bold()),
+                Span::raw(*d),
+            ])
+        })
+        .collect();
+    let width = 36.min(screen.width);
+    let height = (lines.len() as u16 + 2).min(screen.height);
+    let area = Rect {
+        x: screen.x + (screen.width - width) / 2,
+        y: screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(" keys · ? or esc to close ");
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
