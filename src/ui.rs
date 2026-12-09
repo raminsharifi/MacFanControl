@@ -7,6 +7,7 @@ use ratatui::widgets::canvas::{Canvas, Line as CanvasLine};
 use ratatui::widgets::{Block, BorderType, Clear, Gauge, Paragraph, Sparkline};
 
 use crate::app::App;
+use crate::curve::Curve;
 use crate::fan::{Fan, FanMode};
 use crate::plot::Geometry;
 
@@ -270,21 +271,29 @@ fn draw_temps(frame: &mut Frame, area: Rect, app: &App) {
                 ),
             ])
         } else {
-            let mut spans = vec![
-                Span::styled("curve ", Style::new().fg(DIM)),
-                Span::styled(app.curve.to_string(), Style::new().fg(Color::White)),
-            ];
-            if let Some((_, t)) = app.temps.hottest() {
-                let pct = app.curve.eval(*t);
-                spans.push(Span::styled(
-                    format!("   → {pct:.0}%"),
-                    Style::new().fg(MANUAL).bold(),
-                ));
-            }
-            Line::from(spans)
+            curve_row_line(&app.curve, app.curve_temp())
         };
         frame.render_widget(Paragraph::new(curve_line), rows[1]);
     }
+}
+
+fn curve_row_line(curve: &Curve, temp: Option<f32>) -> Line<'static> {
+    let mut spans = vec![
+        Span::styled("curve ", Style::new().fg(DIM)),
+        Span::styled(curve.to_string(), Style::new().fg(Color::White)),
+    ];
+    if let Some(t) = temp {
+        let pct = curve.eval(t);
+        spans.push(Span::styled(
+            format!("   → {pct:.0}%"),
+            Style::new().fg(MANUAL).bold(),
+        ));
+        spans.push(Span::styled(
+            format!(" (smoothed {t:.1}°C)"),
+            Style::new().fg(DIM),
+        ));
+    }
+    Line::from(spans)
 }
 
 const GRID: Color = Color::Rgb(55, 55, 70);
@@ -397,7 +406,7 @@ fn draw_curve(frame: &mut Frame, geo: &Geometry, app: &App) {
     } else {
         Color::Rgb(170, 170, 190)
     };
-    let hot = app.temps.hottest().map(|(_, t)| *t);
+    let hot = app.curve_temp();
     let ([x0, x1], [y0, y1]) = geo.canvas_bounds();
     let (lo, hi) = (f64::from(geo.lo), f64::from(geo.hi));
     let canvas = Canvas::default()
@@ -440,7 +449,7 @@ fn draw_curve(frame: &mut Frame, geo: &Geometry, app: &App) {
 
 fn draw_markers(frame: &mut Frame, geo: &Geometry, app: &App) {
     let buf = frame.buffer_mut();
-    if let Some(t) = app.temps.hottest().map(|(_, t)| *t) {
+    if let Some(t) = app.curve_temp() {
         buf[(geo.col(t), geo.row(app.curve.eval(t)))]
             .set_symbol("◆")
             .set_style(Style::new().fg(ACCENT).bold());
@@ -697,5 +706,26 @@ mod tests {
         // Tiny terminal does not panic.
         let mut tiny = Terminal::new(TestBackend::new(10, 5)).unwrap();
         tiny.draw(|f| draw_help_menu(f, f.area())).unwrap();
+    }
+
+    #[test]
+    fn curve_row_renders_smoothed_temp_and_pct() {
+        let curve = Curve::default(); // 40:30, 60:60, 90:100
+        let mut term = Terminal::new(TestBackend::new(80, 1)).unwrap();
+        term.draw(|f| {
+            f.render_widget(Paragraph::new(curve_row_line(&curve, Some(62.4))), f.area());
+        })
+        .unwrap();
+        let line = row_text(&term, 0);
+        assert!(line.contains("→ 63% (smoothed 62.4°C)"), "unexpected curve row: {line:?}");
+
+        let mut empty = Terminal::new(TestBackend::new(80, 1)).unwrap();
+        empty
+            .draw(|f| {
+                f.render_widget(Paragraph::new(curve_row_line(&curve, None)), f.area());
+            })
+            .unwrap();
+        let line = row_text(&empty, 0);
+        assert!(!line.contains("smoothed"), "none temp should omit smoothed readout: {line:?}");
     }
 }

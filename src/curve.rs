@@ -1,10 +1,83 @@
 use std::fmt;
+use std::time::Duration;
 
 use crate::fan::Fan;
 
 const MAX_TEMP: f32 = 120.0;
 /// Minimum spacing between neighbouring points, in °C.
 const MIN_GAP: f32 = 1.0;
+
+/// Default rise time constant for [`Smoother`]: damps 1–3 s thermal spikes
+/// while still reaching ~63% of a sustained load step within 5 s.
+pub const DEFAULT_RISE_TAU: Duration = Duration::from_secs(5);
+/// Default fall time constant for [`Smoother`]: spins fans down more gradually
+/// than they ramp up to clear residual heat and avoid burst-to-burst hunting.
+pub const DEFAULT_FALL_TAU: Duration = Duration::from_secs(10);
+
+/// Asymmetric exponential moving average for smoothing hotspot temperatures
+/// before evaluating a [`Curve`].
+///
+/// Parameterised by continuous-time constants (`rise` and `fall`), so its
+/// response is independent of the polling interval: short spikes are damped
+/// instead of jerking fan speed up and down, sustained loads ramp fans up
+/// promptly, and long gaps (such as sleep/wake) snap cleanly to the live
+/// reading.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Smoother {
+    rise: Duration,
+    fall: Duration,
+    value: Option<f32>,
+}
+
+impl Default for Smoother {
+    fn default() -> Self {
+        Self::new(DEFAULT_RISE_TAU, DEFAULT_FALL_TAU)
+    }
+}
+
+impl Smoother {
+    /// Creates a smoother with the given `rise` (heating) and `fall` (cooling)
+    /// time constants. A zero duration disables smoothing in that direction.
+    pub fn new(rise: Duration, fall: Duration) -> Self {
+        Self { rise, fall, value: None }
+    }
+
+    /// Feeds a new temperature reading taken `dt` after the previous sample and
+    /// returns the updated smoothed temperature.
+    ///
+    /// The first finite sample seeds the filter immediately (no cold-start lag).
+    /// Non-finite samples (`NaN`, `±inf`) are ignored without disturbing state.
+    pub fn update(&mut self, sample: f32, dt: Duration) -> Option<f32> {
+        if !sample.is_finite() {
+            return self.value;
+        }
+        let next = match self.value {
+            None => sample,
+            Some(prev) => {
+                let tau = if sample >= prev { self.rise } else { self.fall };
+                let tau_s = tau.as_secs_f64();
+                if tau_s <= 0.0 {
+                    sample
+                } else {
+                    let alpha = (-(-dt.as_secs_f64() / tau_s).exp_m1()).clamp(0.0, 1.0) as f32;
+                    prev + alpha * (sample - prev)
+                }
+            }
+        };
+        self.value = Some(next);
+        self.value
+    }
+
+    /// Current smoothed temperature, or `None` if unseeded or after [`Self::reset`].
+    pub fn value(&self) -> Option<f32> {
+        self.value
+    }
+
+    /// Clears the smoother state so the next valid sample seeds it freshly.
+    pub fn reset(&mut self) {
+        self.value = None;
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Point {
@@ -317,5 +390,111 @@ mod tests {
         assert!(Curve::parse("200:50").is_err());
         assert!(Curve::parse("60:40,60:80").is_err());
         assert!(Curve::parse("(40, 30").is_err());
+    }
+
+    #[test]
+    fn smoother_seeds_immediately_without_cold_start_lag() {
+        let mut s = Smoother::default();
+        assert_eq!(s.value(), None);
+        assert_eq!(s.update(55.0, Duration::ZERO), Some(55.0));
+        assert_eq!(s.value(), Some(55.0));
+    }
+
+    #[test]
+    fn smoother_damps_short_spikes() {
+        let mut s = Smoother::default();
+        let tick = Duration::from_secs(1);
+        s.update(50.0, Duration::ZERO);
+
+        // A 1-second +40°C burst should move smoothed temp by <20% of the spike.
+        let after_1s = s.update(90.0, tick).unwrap();
+        assert!(
+            after_1s > 56.0 && after_1s < 58.0,
+            "1s spike should be strongly damped, got {after_1s}"
+        );
+
+        // A 2-second burst still stays well below the raw peak.
+        let after_2s = s.update(90.0, tick).unwrap();
+        assert!(
+            after_2s > 62.0 && after_2s < 64.5,
+            "2s spike should stay damped, got {after_2s}"
+        );
+
+        // Once the burst ends, the smoothed reading decays smoothly back down.
+        let cool_1 = s.update(50.0, tick).unwrap();
+        let cool_2 = s.update(50.0, tick).unwrap();
+        assert!(cool_1 < after_2s && cool_2 < cool_1 && cool_2 > 50.0);
+    }
+
+    #[test]
+    fn smoother_converges_on_sustained_load_and_rises_faster_than_it_falls() {
+        let tick = Duration::from_secs(1);
+
+        let mut up = Smoother::default();
+        up.update(50.0, Duration::ZERO);
+        for _ in 0..5 {
+            up.update(90.0, tick);
+        }
+        let up_5s = up.value().unwrap();
+        // After 1 time constant (5s), EMA reaches 1 - 1/e ≈ 63.2% of the +40°C step (~75.3°C).
+        assert!((up_5s - 75.28).abs() < 0.2, "5s step response: {up_5s}");
+        for _ in 0..10 {
+            up.update(90.0, tick);
+        }
+        let up_15s = up.value().unwrap();
+        // After 3 time constants (15s), EMA reaches ~95% of the step (~88.0°C).
+        assert!((up_15s - 88.0).abs() < 0.2, "15s step response: {up_15s}");
+
+        let mut down = Smoother::default();
+        down.update(90.0, Duration::ZERO);
+        for _ in 0..5 {
+            down.update(50.0, tick);
+        }
+        let down_5s = down.value().unwrap();
+        // Cooling uses tau_down = 10s, so 5s covers ~39.3% of the 40°C drop (~74.3°C).
+        assert!((down_5s - 74.26).abs() < 0.2, "5s cool-down response: {down_5s}");
+        assert!(
+            (up_5s - 50.0) > (90.0 - down_5s),
+            "heating must respond faster than cooling"
+        );
+    }
+
+    #[test]
+    fn smoother_is_invariant_to_poll_interval_and_handles_edge_cases() {
+        // Ten 100ms steps at constant input equal one 1s step.
+        let mut fast = Smoother::default();
+        let mut slow = Smoother::default();
+        fast.update(50.0, Duration::ZERO);
+        slow.update(50.0, Duration::ZERO);
+        for _ in 0..10 {
+            fast.update(90.0, Duration::from_millis(100));
+        }
+        slow.update(90.0, Duration::from_secs(1));
+        assert!((fast.value().unwrap() - slow.value().unwrap()).abs() < 1e-4);
+
+        // Zero dt keeps the existing smoothed value intact.
+        let before = slow.value().unwrap();
+        assert_eq!(slow.update(100.0, Duration::ZERO), Some(before));
+
+        // Non-finite samples are ignored without poisoning state.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(slow.update(bad, Duration::from_secs(1)), Some(before));
+        }
+
+        // Long gap (e.g. sleep/wake) snaps cleanly to the live reading.
+        let woke = slow.update(42.0, Duration::from_secs(3600)).unwrap();
+        assert!((woke - 42.0).abs() < 1e-4);
+
+        // Reset clears state so the next reading seeds freshly.
+        slow.reset();
+        assert_eq!(slow.value(), None);
+        assert_eq!(slow.update(f32::NAN, Duration::from_secs(1)), None);
+        assert_eq!(slow.update(68.0, Duration::from_secs(1)), Some(68.0));
+
+        // Zero time constants act as a direct pass-through.
+        let mut passthrough = Smoother::new(Duration::ZERO, Duration::ZERO);
+        assert_eq!(passthrough.update(40.0, Duration::ZERO), Some(40.0));
+        assert_eq!(passthrough.update(85.0, Duration::from_secs(1)), Some(85.0));
+        assert_eq!(passthrough.update(45.0, Duration::from_secs(1)), Some(45.0));
     }
 }

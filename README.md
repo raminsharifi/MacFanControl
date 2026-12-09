@@ -32,7 +32,7 @@ Built and tested on an Apple Silicon MacBook Pro (M3 Pro, `Mac15,7`) running mac
 ## Features
 
 - **Live dashboard** — per-fan RPM gauge, target, hardware min/max, and mode badge (`AUTO` / `MANUAL` / `CURVE` / `SYSTEM`), refreshed every second
-- **Temperature-response fan curves** — define piecewise-linear `(hotspot °C, fan %)` curves on the command line or interactively in the TUI, continuously evaluated every second
+- **Temperature-response fan curves** — define piecewise-linear `(hotspot °C, fan %)` curves on the command line or interactively in the TUI, continuously evaluated every second with smoothed hotspot tracking so brief thermal spikes don't jerk fan speeds up and down
 - **Interactive curve plot** — see the curve and where your hottest sensor sits on it, then edit it with the mouse: drag points, click to add, right-click to delete, scroll for ±1%. Changes apply live, can be undone (`u`), and are saved between runs
 - **Full thermal picture** — auto-discovers every readable temperature sensor on your machine (215 on an M3 Pro) and shows the average and the hottest one, so you can see *why* the fans are spinning
 - **RPM history sparkline** — a rolling 4-minute graph for the selected fan (shown when the terminal is tall enough)
@@ -169,7 +169,7 @@ Inside the TUI you can also press `c` to toggle the curve on/off, `C` to edit th
 | scroll over a point | adjust its fan speed by ±1% |
 | hover | highlight a point and show its °C, % and the RPM it gives the selected fan |
 
-The plot marks your current hottest sensor with a ◆ on the curve. Mouse precision is one terminal cell, so use scrolling for exact percentages. Edits only drive the fans while the curve is active (`c`); otherwise they just reshape the curve.
+The plot marks the smoothed hotspot temperature driving the curve with a ◆ on the curve (asymmetric exponential moving average — 5 s rise, 10 s fall — with a small RPM deadband so brief spikes don't jerk fan speed, while sustained loads still ramp up promptly). Mouse precision is one terminal cell, so use scrolling for exact percentages. Edits only drive the fans while the curve is active (`c`); otherwise they just reshape the curve.
 
 The curve is saved to `~/.config/macfan/curve` after every edit (under `sudo`, in the invoking user's home) and reloaded on the next start. `--curve` overrides the saved curve for that run. Press `u` to undo edits and `D` to reset to the default curve.
 
@@ -311,7 +311,7 @@ cargo clippy --locked --no-default-features --all-targets -- -D warnings
 | `src/control.rs` | control thread: unlock sequence, retries, re-assertion, restore guarantees |
 | `src/persist.rs` | saves the edited curve to `~/.config/macfan/curve` (owned by the invoking user under `sudo`) and reloads it on start |
 | `src/plot.rs` | maps curve coordinates to terminal cells for the plot and mouse editing |
-| `src/curve.rs` | piecewise-linear temperature-response fan curve parser and evaluator |
+| `src/curve.rs` | piecewise-linear temperature-response fan curve parser, evaluator, and temperature smoother |
 | `src/temps.rs` | sensor discovery, current individual readings, live aggregates, and retries |
 | `src/app.rs` | TUI state, key and mouse handling, curve undo |
 | `src/ui.rs` | ratatui rendering, including the curve plot |
