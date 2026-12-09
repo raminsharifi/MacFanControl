@@ -44,6 +44,8 @@ pub struct App {
     pub plot: Cell<Geometry>,
     pub selected_point: Option<usize>,
     pub dragging: bool,
+    /// When set, mouse input on the curve plot is ignored (keyboard edits still work).
+    pub locked: bool,
     pub hover: Option<usize>,
     pub cursor: Option<(f32, f32)>,
     undo: Vec<Curve>,
@@ -86,6 +88,7 @@ impl App {
             plot: Cell::new(Geometry::default()),
             selected_point: None,
             dragging: false,
+            locked: false,
             hover: None,
             cursor: None,
             undo: Vec::new(),
@@ -244,6 +247,7 @@ impl App {
                 self.curve_input = Some(self.curve.to_input_string());
                 self.status = None;
             }
+            KeyCode::Char('x') => self.toggle_lock(),
             KeyCode::Char('u') => self.undo(),
             KeyCode::Char('D') => self.reset_curve(),
             KeyCode::Char('a') => self.all_auto(),
@@ -280,6 +284,9 @@ impl App {
         let inside = geo.contains(m.column, m.row);
         self.cursor = inside.then(|| geo.data(m.column, m.row));
         self.hover = if inside { self.point_at(m.column, m.row) } else { None };
+        if self.locked {
+            return;
+        }
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) if inside => {
                 let origin = self.curve.clone();
@@ -330,6 +337,24 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Locks or unlocks mouse editing of the curve. Locking mid-drag ends the drag where
+    /// the point currently sits.
+    fn toggle_lock(&mut self) {
+        self.locked = !self.locked;
+        if self.locked && self.dragging {
+            self.end_drag();
+        }
+        self.hover = None;
+        self.status = Some(Status {
+            error: false,
+            text: if self.locked {
+                "curve locked: mouse edits off (x to unlock)".into()
+            } else {
+                "curve unlocked: mouse edits on".into()
+            },
+        });
     }
 
     fn end_drag(&mut self) {

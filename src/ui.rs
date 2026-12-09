@@ -295,7 +295,7 @@ fn draw_curve_plot(frame: &mut Frame, area: Rect, app: &App) {
         .border_style(Style::new().fg(if app.dragging { ACCENT } else { DIM }))
         .title(plot_title(app))
         .title_bottom(Line::from(Span::styled(
-            " drag point · click add · right-click delete · scroll ±1% · u undo · D reset ",
+            " drag point · click add · right-click delete · scroll ±1% · u undo · D reset · x lock ",
             Style::new().fg(DIM),
         )));
     let inner = block.inner(area);
@@ -329,6 +329,9 @@ fn plot_title(app: &App) -> Line<'static> {
         spans.push(Span::styled(" CURVE ", Style::new().fg(Color::Black).bg(MANUAL).bold()));
     } else {
         spans.push(Span::styled(" inactive — press c to apply ", Style::new().fg(DIM).italic()));
+    }
+    if app.locked {
+        spans.push(Span::styled(" LOCKED ", Style::new().fg(Color::Black).bg(WARM).bold()));
     }
     let focus = if app.dragging { app.selected_point } else { app.hover.or(app.selected_point) };
     if let Some(p) = focus.and_then(|i| app.curve.points().get(i)) {
@@ -500,7 +503,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
 
 fn draw_help(frame: &mut Frame, area: Rect) {
     let help = Line::from(Span::styled(
-        " ↑↓ select   ←→ ±100   ⇧←→ ±500   m manual/auto   c curve   C edit curve   u undo curve   a all auto   f full blast   space link   q quit   Q keep",
+        " ↑↓ select   ←→ ±100   ⇧←→ ±500   m manual/auto   c curve   C edit curve   u undo curve   x lock curve   a all auto   f full blast   space link   q quit   Q keep",
         Style::new().fg(DIM),
     ));
     frame.render_widget(Paragraph::new(help), area);

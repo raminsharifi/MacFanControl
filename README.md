@@ -192,6 +192,7 @@ Mac15,7 · Apple M3 Pro
 | `C` | edit the fan curve inline (`temp:pct` points, `Enter` to apply, `Esc` to cancel) |
 | mouse | edit the curve on the plot — see [Fan curves](#fan-curves) |
 | `u` / `D` | undo the last curve edit / reset the curve to the default |
+| `x` | lock the curve plot: mouse clicks, drags, scrolls and right-clicks are ignored until you press `x` again (keyboard edits still work) |
 | `a` | all fans back to automatic |
 | `f` | full blast (pin at hardware max) |
 | `space` | toggle linked mode (apply changes to all fans vs. just the selected one) |
