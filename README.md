@@ -97,7 +97,7 @@ consumers can omit the terminal dependencies:
 
 ```toml
 [target.'cfg(target_os = "macos")'.dependencies]
-macfan = { git = "https://github.com/raminsharifi/MacFanControl.git", tag = "v0.4.0", default-features = false }
+macfan = { git = "https://github.com/raminsharifi/MacFanControl.git", tag = "v0.4.1", default-features = false }
 ```
 
 This library requires macOS; cross-platform applications should use the
@@ -332,7 +332,7 @@ Thanks to:
 
 - [Josh Hansen (@joshhansen)](https://github.com/joshhansen) for the library interface and individual temperature readings in v0.3.0
 - [@hap911](https://github.com/hap911) for M5 Ultra (`Mac17,15`) zone-setpoint filtering in v0.4.0
-- [@mechanical-dance](https://github.com/mechanical-dance) for the curve plot lock, `?` help overlay, narrow footer layout, and M5 Max (`Mac17,11`) verification in v0.4.0
+- [@mechanical-dance](https://github.com/mechanical-dance) for the curve plot lock, `?` help overlay, narrow footer layout, and M5 Max (`Mac17,11`) verification & zone-setpoint filtering in v0.4.0–v0.4.1
 - [Nicolás Stuardo Díaz (@nstuardod)](https://github.com/nstuardod) for reporting and motivating the fan curve smoothing improvement in v0.4.0
 
 macfan stands on prior work that mapped this territory:

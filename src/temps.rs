@@ -13,11 +13,12 @@ fn plausible(t: f32) -> bool {
 }
 
 /// Apple Silicon exposes per-zone thermal *setpoints* as `Tf<digit>6` (e.g. `Tf16`
-/// for the CPU zone, `Tf26` for the GPU zone). On Apple M5 Ultra these are firmware
-/// targets, not measured die temperatures: they stay constant under load (73–88°C)
-/// and would otherwise dominate `hottest()` and drive a temperature curve to max.
-/// Other Mac generations may report live readings under these keys, so exclusion is
-/// opt-in via [`Temps::drop_zone_setpoints`] and gated on verified hardware.
+/// for the CPU zone, `Tf26` for the GPU zone). On Apple M5 Ultra (`Mac17,15`) and
+/// Apple M5 Max (`Mac17,11`) these are firmware targets, not measured die temperatures:
+/// they stay constant under load and would otherwise dominate `hottest()` and drive a
+/// temperature curve to max. Other Mac generations may report live readings under these
+/// keys, so exclusion is opt-in via [`Temps::drop_zone_setpoints`] and gated on verified
+/// hardware.
 fn is_zone_setpoint(key: &str) -> bool {
     let b = key.as_bytes();
     b.len() == 4 && b[0] == b'T' && b[1] == b'f' && b[2].is_ascii_digit() && b[3] == b'6'
@@ -47,8 +48,9 @@ impl Temps {
     /// Drop per-zone thermal setpoints (`Tf<digit>6`) from the sensor set.
     ///
     /// Only safe where these keys are firmware targets rather than measurements.
-    /// Verified on Apple M5 Ultra (`Mac17,15`); callers must gate this by hardware
-    /// and leave other models on the default `discover` behaviour.
+    /// Verified on Apple M5 Ultra (`Mac17,15`) and Apple M5 Max (`Mac17,11`); callers
+    /// must gate this by hardware and leave other models on the default `discover`
+    /// behaviour.
     pub fn drop_zone_setpoints(&mut self) {
         self.keys.retain(|k| !is_zone_setpoint(k));
         self.temps.retain(|k, _| !is_zone_setpoint(k));
