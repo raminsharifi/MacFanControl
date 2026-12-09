@@ -51,8 +51,9 @@ Built and tested on an Apple Silicon MacBook Pro (M3 Pro, `Mac15,7`) running mac
 | MacBook Pro M3 Pro (`Mac15,7`), macOS 26 | ✅ developed & tested on this machine |
 | Other M3 / M4 Macs with fans | ✅ expected to work (same `Ftst` unlock path) |
 | M1 / M2 Macs with fans | ✅ expected to work (direct mode write, no unlock needed) |
-| Apple M5 Ultra (`Mac17,15`), macOS 27 | ✅ verified on hardware — lowercase `F0md` mode keys, no `Ftst`; manual control and `Tf`-setpoint filtering validated |
-| Other M5 Macs | ⚠️ untested — macfan probes the lowercase `F0md` key M5 firmware uses, but no other hardware was available to verify |
+| MacBook Pro M5 Max (`Mac17,11`), macOS 27 | ✅ verified on hardware (lowercase `F0md` key, no unlock needed) |
+| Apple M5 Ultra (`Mac17,15`), macOS 27 | ✅ verified on hardware (lowercase `F0md` key, no `Ftst`; `Tf`-setpoint filtering validated) |
+| Other M5 Macs with fans | ✅ expected to work (same lowercase `F0md` path, no unlock needed) |
 | Intel Macs | ⚠️ untested — the Intel paths (`fpe2` fixed-point encoding, `FS!` force bitmask, `F0ID` fan names) are implemented but have not been run on real hardware |
 | Fanless Macs (MacBook Air) | ❌ nothing to control; macfan exits with a clear message |
 
