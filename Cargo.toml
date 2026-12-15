@@ -17,3 +17,7 @@ tui = ["dep:ratatui"]
 [[bin]]
 name = "macfan"
 required-features = ["tui"]
+
+[[bin]]
+name = "macfan-menubar"
+path = "src/bin/macfan_menubar.rs"
