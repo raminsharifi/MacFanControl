@@ -31,8 +31,9 @@ Built and tested on an Apple Silicon MacBook Pro (M3 Pro, `Mac15,7`) running mac
 
 ## Features
 
-- **Live dashboard** — per-fan RPM gauge, target, hardware min/max, and mode badge (`AUTO` / `MANUAL` / `CURVE` / `SYSTEM`), refreshed every second
-- **Temperature-response fan curves** — define piecewise-linear `(hotspot °C, fan %)` curves on the command line or interactively in the TUI, continuously evaluated every second with smoothed hotspot tracking so brief thermal spikes don't jerk fan speeds up and down
+- **Live dashboard** — per-fan RPM gauge, target, hardware min/max, and mode badge (`AUTO` / `MANUAL` / `CURVE` / `CURVE·AUTO` / `SYSTEM`), refreshed every second
+- **Temperature-response fan curves** — define piecewise-linear `(temp °C, fan %)` curves on the command line or interactively in the TUI, continuously evaluated every second with smoothed CPU/GPU tracking (switchable between `cpu/gpu`, `hottest`, and `avg`) and automatic yield back to macOS at `0%` (or below the lowest curve point) so fans can stop at idle
+- **Battery-friendly unplug handoff** — unplugging AC power automatically restores fans to macOS automatic control so an active curve or manual speed doesn't silently drain your battery (disable with `--no-battery-restore` or `b` in the TUI)
 - **Interactive curve plot** — see the curve and where your smoothed hotspot sits on it, then edit it with the mouse: drag points, click to add, right-click to delete, scroll for ±1%. Changes apply live, can be undone (`u`), reset (`D`), locked against accidental clicks (`x`), and are saved between runs
 - **Full thermal picture** — auto-discovers every readable temperature sensor on your machine (215 on an M3 Pro) and shows the average and the hottest one, so you can see *why* the fans are spinning
 - **RPM history sparkline** — a rolling 4-minute graph for the selected fan (shown when the terminal is tall enough)
@@ -120,7 +121,7 @@ sleep/wake re-assertion remain in the `sudo macfan` TUI.
 
 ### Library use (macOS only)
 
-The library exposes `control`, `curve`, `fan`, `smc`, and `temps`. The `tui`
+The library exposes `control`, `curve`, `fan`, `power`, `smc`, and `temps`. The `tui`
 feature is enabled by default and builds the terminal application. Library-only
 consumers can omit the terminal dependencies:
 
@@ -173,24 +174,35 @@ For driving a `curve::Curve` without reacting to brief single-sample spikes,
 ## Usage
 
 ```
-macfan                     launch the TUI (sudo required to change speeds)
-macfan --curve [SPEC]      launch the TUI with a temperature-response fan curve
-macfan --list              print fans and temperatures, then exit
-macfan --auto              restore all fans to automatic control, then exit
-macfan --help              show help
-macfan --version           print version, then exit
+macfan                         launch the TUI (sudo required to change speeds)
+macfan --curve [SPEC]          launch the TUI with a temperature-response fan curve
+macfan --source <SRC>          curve temperature source: cpu-gpu (default), hottest, avg
+macfan --curve-yield           yield fans to macOS below the lowest curve point
+macfan --no-battery-restore    keep fan settings when unplugging AC power
+macfan --list                  print fans, temperatures, and power source, then exit
+macfan --auto                  restore all fans to automatic control, then exit
+macfan --help                  show help
+macfan --version               print version, then exit
 ```
 
 ### Fan curves
 
-Pass `-c` / `--curve` with coordinate pairs mapping hotspot temperature (°C) to fan speed (% of each fan's `min`–`max` RPM range). Between points, fan speed ramps piecewise-linearly; below the lowest point and above the highest point it clamps:
+Pass `-c` / `--curve` with coordinate pairs mapping temperature (°C) to fan speed (% of each fan's `min`–`max` RPM range). Between points, fan speed ramps piecewise-linearly; below the lowest point and above the highest point it clamps:
 
 ```sh
 sudo macfan --curve 40:30,60:60,90:100
+sudo macfan --curve 60:0,70:15,80:40,90:75,100:95,105:100   # 0% yields to macOS below 60°C
 sudo macfan --curve "40c:30%, 60c:60%, 90c:100%"
 sudo macfan --curve "(40c, 30%) -> (60c, 60%) -> (90c, 100%)"
+sudo macfan --curve --source hottest                         # track single hottest sensor instead of cpu/gpu
 sudo macfan --curve   # uses the default 40°C:30% → 60°C:60% → 90°C:100% curve
 ```
+
+By default, curves track **`cpu/gpu`** — the hotter of the CPU cluster average (`Tp*`/`Te*`/`Tc*` on Apple Silicon, `TC<n>*`/`TCX*` on Intel) and GPU cluster average (`Tg*` on Apple Silicon, `TG*`/`TCGC` on Intel), so chronically hot non-compute sensors (VRMs, power delivery, thermal setpoints) don't spin up the fans at idle, while CPU-only or GPU-only workloads still get full thermal response. Press `s` in the TUI (or pass `--source hottest` / `--source avg`) to switch sources live.
+
+When a curve starts at **`0%`** (e.g. `60:0,70:15,…`), macfan automatically **yields fan control back to macOS** (`CURVE·AUTO`) at or below that threshold — releasing `Ftst` on M3/M4 so fans can stop completely at idle — and re-engages manual control with a 2°C hysteresis band to prevent unlock flapping. Pass `--curve-yield` (or press `y` in the TUI) to enable yielding below the lowest point for non-zero curves as well.
+
+When running on AC power, **unplugging the power adapter** automatically hands fans back to macOS so a forgotten manual speed or aggressive curve doesn't drain your battery (toggle with `b` or disable with `--no-battery-restore`). Engaging fans while already on battery works normally without interference.
 
 Inside the TUI you can also press `c` to toggle the curve on/off, `C` to edit the curve points as text, or edit it graphically on the **fan curve** plot:
 
@@ -215,7 +227,8 @@ Mac15,7 · Apple M3 Pro
   Left Fan         0 RPM  target     0  range 1350–5349  [SYSTEM]
   Right Fan        0 RPM  target     0  range 1458–5777  [SYSTEM]
 
-  temps: avg 46.7°C, hottest 77.4°C (Tf26), 215 sensors
+  temps: cpu/gpu 48.2°C, avg 46.7°C, hottest 77.4°C (Tf26), 215 sensors
+  power: AC Power
 ```
 
 (Yes, 0 RPM is real — on M3-class machines the thermal manager turns the fans completely off at idle.)
@@ -231,6 +244,9 @@ Mac15,7 · Apple M3 Pro
 | `m` | toggle manual / automatic for the selected fan |
 | `c` | toggle temperature-response fan curve mode |
 | `C` | edit the fan curve inline (`temp:pct` points, `Enter` to apply, `Esc` to cancel) |
+| `s` | cycle curve temperature source (`cpu/gpu` → `hottest` → `avg`) |
+| `y` | toggle auto-yield to macOS below the lowest curve point |
+| `b` | toggle automatic restore-to-auto when unplugging AC power |
 | mouse | edit the curve on the plot — see [Fan curves](#fan-curves) |
 | `u` / `D` | undo the last curve edit / reset the curve to the default |
 | `x` | lock/unlock the curve plot (ignores mouse edits; keyboard edits still work) |
@@ -345,6 +361,7 @@ cargo clippy --locked --no-default-features --all-targets -- -D warnings
 | `scripts/build-app.sh` | packages `macfan-menubar` into a standalone `MacFan.app` bundle |
 | `src/smc.rs` | IOKit FFI, 80-byte SMC protocol, typed key read/write, key enumeration |
 | `src/fan.rs` | fan discovery, mode read/write, RPM encoding (`flt`/`fpe2`), Intel fallbacks |
+| `src/power.rs` | macOS AC/battery power-source detection via IOKit Power Sources |
 | `src/control.rs` | control thread: unlock sequence, retries, re-assertion, restore guarantees |
 | `src/persist.rs` | saves the edited curve to `~/.config/macfan/curve` (owned by the invoking user under `sudo`) and reloads it on start |
 | `src/plot.rs` | maps curve coordinates to terminal cells for the plot and mouse editing |

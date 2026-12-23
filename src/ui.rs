@@ -10,6 +10,8 @@ use crate::app::App;
 use crate::curve::Curve;
 use crate::fan::{Fan, FanMode};
 use crate::plot::Geometry;
+use crate::power::PowerSource;
+use crate::temps::TempSource;
 
 const ACCENT: Color = Color::Rgb(0, 215, 255);
 const HOT: Color = Color::Rgb(255, 95, 95);
@@ -65,6 +67,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
             i == app.selected,
             app.linked,
             app.curve_active,
+            app.curve_yielded,
         );
     }
     let base = 1 + app.fans.len();
@@ -88,17 +91,27 @@ fn draw_title(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         Span::styled(" READ-ONLY ", Style::new().fg(Color::Black).bg(WARM).bold())
     };
-    let line = Line::from(vec![
+    let mut spans = vec![
         Span::styled(" MACFAN ", Style::new().fg(Color::Black).bg(ACCENT).bold()),
         Span::raw(" "),
         Span::styled(&app.model, Style::new().fg(Color::White).bold()),
         Span::raw("  "),
         access,
-    ]);
-    frame.render_widget(Paragraph::new(line), area);
+    ];
+    if app.power_source == PowerSource::Battery {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            " BATTERY ",
+            Style::new().fg(Color::Black).bg(WARM).bold(),
+        ));
+    }
+    if !app.restore_on_battery {
+        spans.push(Span::styled("  bat-keep", Style::new().fg(DIM).italic()));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn mode_badge(mode: FanMode, curve_active: bool) -> Span<'static> {
+fn mode_badge(mode: FanMode, curve_active: bool, curve_yielded: bool) -> Span<'static> {
     match mode {
         FanMode::Manual if curve_active => {
             Span::styled(" CURVE ", Style::new().fg(Color::Black).bg(MANUAL).bold())
@@ -106,6 +119,10 @@ fn mode_badge(mode: FanMode, curve_active: bool) -> Span<'static> {
         FanMode::Manual => {
             Span::styled(" MANUAL ", Style::new().fg(Color::Black).bg(MANUAL).bold())
         }
+        FanMode::Auto | FanMode::System if curve_active && curve_yielded => Span::styled(
+            " CURVE·AUTO ",
+            Style::new().fg(Color::Black).bg(ACCENT).bold(),
+        ),
         FanMode::System => Span::styled(
             " SYSTEM ",
             Style::new().fg(Color::Black).bg(Color::Rgb(150, 150, 255)).bold(),
@@ -114,6 +131,7 @@ fn mode_badge(mode: FanMode, curve_active: bool) -> Span<'static> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_fan(
     frame: &mut Frame,
     area: Rect,
@@ -122,6 +140,7 @@ fn draw_fan(
     selected: bool,
     linked: bool,
     curve_active: bool,
+    curve_yielded: bool,
 ) {
     let marker = if selected { "▶ " } else { "  " };
     let link = if selected && linked {
@@ -150,7 +169,7 @@ fn draw_fan(
                     Style::new().fg(Color::White)
                 },
             ),
-            mode_badge(fan.mode, curve_active),
+            mode_badge(fan.mode, curve_active, curve_yielded),
             link,
         ]));
     let inner = block.inner(area);
@@ -212,10 +231,17 @@ fn draw_temps(frame: &mut Frame, area: Rect, app: &App) {
         Style::new().fg(Color::White).bold(),
     )];
     if app.curve_active {
-        title_spans.push(Span::styled(
-            " CURVE ",
-            Style::new().fg(Color::Black).bg(MANUAL).bold(),
-        ));
+        if app.curve_yielded {
+            title_spans.push(Span::styled(
+                " CURVE·AUTO ",
+                Style::new().fg(Color::Black).bg(ACCENT).bold(),
+            ));
+        } else {
+            title_spans.push(Span::styled(
+                " CURVE ",
+                Style::new().fg(Color::Black).bg(MANUAL).bold(),
+            ));
+        }
         title_spans.push(Span::raw(" "));
     }
     let block = Block::bordered()
@@ -241,17 +267,31 @@ fn draw_temps(frame: &mut Frame, area: Rect, app: &App) {
     };
 
     let temp_line = match app.temps.hottest() {
-        Some((key, t)) => Line::from(vec![
-            Span::styled("avg ", Style::new().fg(DIM)),
-            avg_value_span(),
-            Span::styled("   hottest ", Style::new().fg(DIM)),
-            Span::styled(format!("{t:.1}°C"), Style::new().fg(temp_color(*t)).bold()),
-            Span::styled(format!(" ({key})"), Style::new().fg(DIM)),
-            Span::styled(
+        Some((key, t)) => {
+            let mut spans = Vec::new();
+            if let Some(cg) = app.temps.compute_temp() {
+                spans.push(Span::styled("cpu/gpu ", Style::new().fg(DIM)));
+                spans.push(Span::styled(
+                    format!("{cg:.1}°C"),
+                    Style::new().fg(temp_color(cg)).bold(),
+                ));
+                spans.push(Span::styled("   avg ", Style::new().fg(DIM)));
+            } else {
+                spans.push(Span::styled("avg ", Style::new().fg(DIM)));
+            }
+            spans.push(avg_value_span());
+            spans.push(Span::styled("   hottest ", Style::new().fg(DIM)));
+            spans.push(Span::styled(
+                format!("{t:.1}°C"),
+                Style::new().fg(temp_color(*t)).bold(),
+            ));
+            spans.push(Span::styled(format!(" ({key})"), Style::new().fg(DIM)));
+            spans.push(Span::styled(
                 format!("   {} sensors", app.temps.sensor_count()),
                 Style::new().fg(DIM),
-            ),
-        ]),
+            ));
+            Line::from(spans)
+        }
         None => Line::from(Span::styled(
             "no readable temperature sensors",
             Style::new().fg(DIM).italic(),
@@ -266,30 +306,47 @@ fn draw_temps(frame: &mut Frame, area: Rect, app: &App) {
                 Span::styled(input.as_str(), Style::new().fg(Color::White).bold()),
                 Span::styled("█", Style::new().fg(ACCENT)),
                 Span::styled(
-                    "  (temp:pct, e.g. 40:30,60:60,90:100 · Enter apply · Esc cancel)",
+                    "  (temp:pct, e.g. 60:0,70:15,90:100 · Enter apply · Esc cancel)",
                     Style::new().fg(DIM),
                 ),
             ])
         } else {
-            curve_row_line(&app.curve, app.curve_temp())
+            curve_row_line(
+                &app.curve,
+                app.curve_temp(),
+                app.temp_source,
+                app.curve_yielded,
+            )
         };
         frame.render_widget(Paragraph::new(curve_line), rows[1]);
     }
 }
 
-fn curve_row_line(curve: &Curve, temp: Option<f32>) -> Line<'static> {
+fn curve_row_line(
+    curve: &Curve,
+    temp: Option<f32>,
+    source: TempSource,
+    yielded: bool,
+) -> Line<'static> {
     let mut spans = vec![
         Span::styled("curve ", Style::new().fg(DIM)),
         Span::styled(curve.to_string(), Style::new().fg(Color::White)),
     ];
     if let Some(t) = temp {
-        let pct = curve.eval(t);
+        if yielded {
+            spans.push(Span::styled(
+                "   → auto (yielding)",
+                Style::new().fg(ACCENT).bold(),
+            ));
+        } else {
+            let pct = curve.eval(t);
+            spans.push(Span::styled(
+                format!("   → {pct:.0}%"),
+                Style::new().fg(MANUAL).bold(),
+            ));
+        }
         spans.push(Span::styled(
-            format!("   → {pct:.0}%"),
-            Style::new().fg(MANUAL).bold(),
-        ));
-        spans.push(Span::styled(
-            format!(" (smoothed {t:.1}°C)"),
+            format!(" ({} {t:.1}°C)", source.label()),
             Style::new().fg(DIM),
         ));
     }
@@ -340,14 +397,28 @@ fn draw_curve_plot(frame: &mut Frame, area: Rect, app: &App) {
 fn plot_title(app: &App) -> Line<'static> {
     let mut spans = vec![Span::styled(" fan curve ", Style::new().fg(Color::White).bold())];
     if app.curve_active {
-        spans.push(Span::styled(" CURVE ", Style::new().fg(Color::Black).bg(MANUAL).bold()));
+        if app.curve_yielded {
+            spans.push(Span::styled(
+                " CURVE·AUTO ",
+                Style::new().fg(Color::Black).bg(ACCENT).bold(),
+            ));
+        } else {
+            spans.push(Span::styled(" CURVE ", Style::new().fg(Color::Black).bg(MANUAL).bold()));
+        }
     } else {
         spans.push(Span::styled(" inactive — press c to apply ", Style::new().fg(DIM).italic()));
     }
+    spans.push(Span::styled(
+        format!(" [{}]", app.temp_source.label()),
+        Style::new().fg(DIM),
+    ));
+    if app.yield_below_curve {
+        spans.push(Span::styled(" [yield]", Style::new().fg(ACCENT)));
+    } else if app.curve.yield_threshold(false).is_some() {
+        spans.push(Span::styled(" [0%→auto]", Style::new().fg(DIM)));
+    }
     if app.locked {
-        if app.curve_active {
-            spans.push(Span::raw(" "));
-        }
+        spans.push(Span::raw(" "));
         spans.push(Span::styled(" LOCKED ", Style::new().fg(Color::Black).bg(WARM).bold()));
     }
     let focus = if app.dragging { app.selected_point } else { app.hover.or(app.selected_point) };
@@ -409,6 +480,10 @@ fn draw_curve(frame: &mut Frame, geo: &Geometry, app: &App) {
     let hot = app.curve_temp();
     let ([x0, x1], [y0, y1]) = geo.canvas_bounds();
     let (lo, hi) = (f64::from(geo.lo), f64::from(geo.hi));
+    let yield_drop = app
+        .curve
+        .yield_threshold(app.yield_below_curve)
+        .filter(|_| points.first().is_some_and(|p| p.pct > 0.0));
     let canvas = Canvas::default()
         .marker(Marker::Braille)
         .x_bounds([x0, x1])
@@ -426,8 +501,14 @@ fn draw_curve(frame: &mut Frame, geo: &Geometry, app: &App) {
             let (Some(first), Some(last)) = (points.first(), points.last()) else {
                 return;
             };
-            // The curve is flat beyond its end points, so extend it to the plot edges.
-            let mut path = vec![(lo, f64::from(first.pct))];
+            // Extend to plot edges: drop to 0% below `first.temp` when yielding a non-zero curve.
+            let mut path = Vec::with_capacity(points.len() + 3);
+            if let Some(thresh) = yield_drop {
+                path.push((lo, 0.0));
+                path.push((f64::from(thresh), 0.0));
+            } else {
+                path.push((lo, f64::from(first.pct)));
+            }
             path.extend(points.iter().map(|p| (f64::from(p.temp), f64::from(p.pct))));
             path.push((hi, f64::from(last.pct)));
             for w in path.windows(2) {
@@ -441,6 +522,9 @@ fn draw_curve(frame: &mut Frame, geo: &Geometry, app: &App) {
     let buf = frame.buffer_mut();
     for col in area.left()..area.right() {
         let (temp, _) = geo.data(col, area.y);
+        if yield_drop.is_some_and(|thresh| temp < thresh) {
+            continue;
+        }
         for row in geo.row(app.curve.eval(temp)) + 1..area.bottom() {
             buf[(col, row)].set_bg(fill);
         }
@@ -450,7 +534,13 @@ fn draw_curve(frame: &mut Frame, geo: &Geometry, app: &App) {
 fn draw_markers(frame: &mut Frame, geo: &Geometry, app: &App) {
     let buf = frame.buffer_mut();
     if let Some(t) = app.curve_temp() {
-        buf[(geo.col(t), geo.row(app.curve.eval(t)))]
+        let yielded = if app.curve_active {
+            app.curve_yielded
+        } else {
+            app.curve.should_yield(t, false, app.yield_below_curve)
+        };
+        let marker_pct = if yielded { 0.0 } else { app.curve.eval(t) };
+        buf[(geo.col(t), geo.row(marker_pct))]
             .set_symbol("◆")
             .set_style(Style::new().fg(ACCENT).bold());
     }
@@ -520,28 +610,47 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
 
 struct KeyHint {
     key: &'static str,
-    footer: Option<&'static str>,
     help: &'static str,
 }
 
-/// Keybindings shown in the `?` help overlay and (in compact form) in the footer.
+/// Compact key hints shown in the bottom footer (dropped at item boundaries on narrow terminals).
+const FOOTER_KEYS: &[&str] = &[
+    "↑↓ select",
+    "←→ ±100",
+    "⇧←→ ±500",
+    "m manual/auto",
+    "c curve",
+    "C edit curve",
+    "s source",
+    "u undo",
+    "D reset",
+    "x lock",
+    "a all auto",
+    "f full blast",
+    "space link",
+    "r refresh",
+    "q quit",
+    "Q keep",
+];
+
+/// Full keybinding reference shown in the `?` help overlay (fits within an 80×24 terminal).
 const KEYS: &[KeyHint] = &[
-    KeyHint { key: "↑↓", footer: Some("↑↓ select"), help: "select fan" },
-    KeyHint { key: "←→", footer: Some("←→ ±100"), help: "target ±100 RPM" },
-    KeyHint { key: "⇧←→", footer: Some("⇧←→ ±500"), help: "target ±500 RPM" },
-    KeyHint { key: "m", footer: Some("m manual/auto"), help: "manual / auto" },
-    KeyHint { key: "c", footer: Some("c curve"), help: "toggle curve" },
-    KeyHint { key: "C", footer: Some("C edit curve"), help: "edit curve as text" },
-    KeyHint { key: "u", footer: Some("u undo"), help: "undo curve edit" },
-    KeyHint { key: "D", footer: Some("D reset"), help: "reset curve" },
-    KeyHint { key: "x", footer: Some("x lock"), help: "lock curve plot" },
-    KeyHint { key: "a", footer: Some("a all auto"), help: "all fans auto" },
-    KeyHint { key: "f", footer: Some("f full blast"), help: "full blast" },
-    KeyHint { key: "space", footer: Some("space link"), help: "link fans" },
-    KeyHint { key: "r", footer: Some("r refresh"), help: "refresh" },
-    KeyHint { key: "q / Esc", footer: Some("q quit"), help: "quit (fans restore)" },
-    KeyHint { key: "Q", footer: Some("Q keep"), help: "quit, keep settings" },
-    KeyHint { key: "?", footer: None, help: "this menu" },
+    KeyHint { key: "↑↓", help: "select fan" },
+    KeyHint { key: "←→ / ⇧←→", help: "target ±100 / ±500 RPM" },
+    KeyHint { key: "m", help: "manual / auto" },
+    KeyHint { key: "c / C", help: "toggle / edit curve" },
+    KeyHint { key: "s", help: "cycle temp source (cpu/gpu)" },
+    KeyHint { key: "y", help: "yield below lowest curve pt" },
+    KeyHint { key: "b", help: "restore auto on unplug" },
+    KeyHint { key: "u / D", help: "undo / reset curve" },
+    KeyHint { key: "x", help: "lock curve plot" },
+    KeyHint { key: "a", help: "all fans auto" },
+    KeyHint { key: "f", help: "full blast" },
+    KeyHint { key: "space", help: "link fans" },
+    KeyHint { key: "r", help: "refresh" },
+    KeyHint { key: "q / Esc", help: "quit (fans restore)" },
+    KeyHint { key: "Q", help: "quit, keep settings" },
+    KeyHint { key: "?", help: "this menu" },
 ];
 
 const MOUSE: &[(&str, &str)] = &[
@@ -594,7 +703,7 @@ fn draw_footer(frame: &mut Frame, area: Rect) {
     let [keys, hint] = Layout::horizontal([Constraint::Min(0), Constraint::Length(hint_width)])
         .spacing(1)
         .areas(area);
-    let text = fit_items(KEYS.iter().filter_map(|k| k.footer), keys.width as usize);
+    let text = fit_items(FOOTER_KEYS.iter().copied(), keys.width as usize);
     frame.render_widget(Paragraph::new(Span::styled(text, Style::new().fg(DIM))), keys);
     frame.render_widget(
         Paragraph::new(Span::styled(HELP_HINT, Style::new().fg(Color::Black).bg(ACCENT).bold())),
@@ -620,7 +729,7 @@ fn draw_help_menu(frame: &mut Frame, screen: Rect) {
             Span::raw(*desc),
         ])
     }));
-    let width = 38.min(screen.width);
+    let width = 44.min(screen.width);
     let height = (lines.len() as u16 + 2).min(screen.height);
     let area = Rect {
         x: screen.x + (screen.width - width) / 2,
@@ -713,19 +822,40 @@ mod tests {
         let curve = Curve::default(); // 40:30, 60:60, 90:100
         let mut term = Terminal::new(TestBackend::new(80, 1)).unwrap();
         term.draw(|f| {
-            f.render_widget(Paragraph::new(curve_row_line(&curve, Some(62.4))), f.area());
+            f.render_widget(
+                Paragraph::new(curve_row_line(&curve, Some(62.4), TempSource::Compute, false)),
+                f.area(),
+            );
         })
         .unwrap();
         let line = row_text(&term, 0);
-        assert!(line.contains("→ 63% (smoothed 62.4°C)"), "unexpected curve row: {line:?}");
+        assert!(line.contains("→ 63% (cpu/gpu 62.4°C)"), "unexpected curve row: {line:?}");
+
+        let mut yielded = Terminal::new(TestBackend::new(80, 1)).unwrap();
+        yielded
+            .draw(|f| {
+                f.render_widget(
+                    Paragraph::new(curve_row_line(&curve, Some(38.0), TempSource::Compute, true)),
+                    f.area(),
+                );
+            })
+            .unwrap();
+        let line = row_text(&yielded, 0);
+        assert!(
+            line.contains("→ auto (yielding) (cpu/gpu 38.0°C)"),
+            "unexpected yielded curve row: {line:?}"
+        );
 
         let mut empty = Terminal::new(TestBackend::new(80, 1)).unwrap();
         empty
             .draw(|f| {
-                f.render_widget(Paragraph::new(curve_row_line(&curve, None)), f.area());
+                f.render_widget(
+                    Paragraph::new(curve_row_line(&curve, None, TempSource::Hottest, false)),
+                    f.area(),
+                );
             })
             .unwrap();
         let line = row_text(&empty, 0);
-        assert!(!line.contains("smoothed"), "none temp should omit smoothed readout: {line:?}");
+        assert!(!line.contains("hottest"), "none temp should omit source readout: {line:?}");
     }
 }

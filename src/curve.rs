@@ -13,6 +13,10 @@ pub const DEFAULT_RISE_TAU: Duration = Duration::from_secs(5);
 /// Default fall time constant for [`Smoother`]: spins fans down more gradually
 /// than they ramp up to clear residual heat and avoid burst-to-burst hunting.
 pub const DEFAULT_FALL_TAU: Duration = Duration::from_secs(10);
+/// Hysteresis (°C) above the yield threshold before re-engaging manual fan
+/// control. Prevents rapid yield/unlock flapping around the threshold
+/// (especially important on M3/M4 Macs where unlocking takes 3–6 s).
+pub const YIELD_HYSTERESIS_C: f32 = 2.0;
 
 /// Asymmetric exponential moving average for smoothing hotspot temperatures
 /// before evaluating a [`Curve`].
@@ -243,6 +247,61 @@ impl Curve {
         let min = fan.min.max(0.0);
         let max = fan.max.max(min);
         (min + (max - min) * (pct / 100.0)).clamp(min, max)
+    }
+
+    /// Returns `(threshold_temp, inclusive, next_temp)` when automatic yield to
+    /// macOS is active for this curve, or `None` when the curve should always
+    /// hold manual control.
+    ///
+    /// Automatic yield is active whenever:
+    /// - The curve starts with a `0%` region (e.g. `60:0, 70:15, ...`), where
+    ///   `0%` yields at or below the end of the leading `0%` prefix; or
+    /// - `yield_below_min` is enabled, yielding strictly below the lowest point.
+    fn yield_spec(&self, yield_below_min: bool) -> Option<(f32, bool, Option<f32>)> {
+        let first = self.points.first()?;
+        if first.pct <= 0.0 {
+            let zero_len = self.points.iter().take_while(|p| p.pct <= 0.0).count();
+            let threshold = self.points[zero_len - 1].temp;
+            let next = self.points.get(zero_len).map(|p| p.temp);
+            Some((threshold, true, next))
+        } else if yield_below_min {
+            let next = self.points.get(1).map(|p| p.temp);
+            Some((first.temp, false, next))
+        } else {
+            None
+        }
+    }
+
+    /// Temperature threshold (°C) at which this curve yields control back to
+    /// macOS, if yielding is enabled via a leading `0%` point or `yield_below_min`.
+    pub fn yield_threshold(&self, yield_below_min: bool) -> Option<f32> {
+        self.yield_spec(yield_below_min).map(|(t, _, _)| t)
+    }
+
+    /// Decides whether the curve should yield fan control to macOS (allowing
+    /// fans to drop to 0 RPM at idle) with hysteresis to avoid flapping.
+    pub fn should_yield(&self, temp: f32, currently_yielded: bool, yield_below_min: bool) -> bool {
+        if !temp.is_finite() {
+            return false;
+        }
+        let Some((threshold, inclusive, next)) = self.yield_spec(yield_below_min) else {
+            return false;
+        };
+        // If every point on the curve is 0%, always yield.
+        if inclusive && next.is_none() && self.points.last().is_some_and(|p| p.pct <= 0.0) {
+            return true;
+        }
+        let hyst = match next {
+            Some(n) => ((n - threshold) * 0.5).clamp(0.0, YIELD_HYSTERESIS_C),
+            None => YIELD_HYSTERESIS_C,
+        };
+        if currently_yielded {
+            temp < threshold + hyst
+        } else if inclusive {
+            temp <= threshold
+        } else {
+            temp < threshold
+        }
     }
 
     pub fn to_input_string(&self) -> String {
@@ -496,5 +555,56 @@ mod tests {
         assert_eq!(passthrough.update(40.0, Duration::ZERO), Some(40.0));
         assert_eq!(passthrough.update(85.0, Duration::from_secs(1)), Some(85.0));
         assert_eq!(passthrough.update(45.0, Duration::from_secs(1)), Some(45.0));
+    }
+
+    #[test]
+    fn curve_yield_zero_pct_with_hysteresis() {
+        let c = Curve::parse("60:0,70:15,80:40,90:75,100:95,105:100").unwrap();
+        assert_eq!(c.yield_threshold(false), Some(60.0));
+
+        // Idle at 45°C: yields immediately even without explicit --curve-yield.
+        assert!(c.should_yield(45.0, false, false));
+        assert!(c.should_yield(60.0, false, false));
+        assert!(!c.should_yield(60.5, false, false));
+
+        // While yielded, stays yielded until temp reaches 60 + 2 = 62°C.
+        assert!(c.should_yield(60.5, true, false));
+        assert!(c.should_yield(61.9, true, false));
+        assert!(!c.should_yield(62.0, true, false));
+
+        // Once re-engaged, stays engaged until cooling back to <= 60°C.
+        assert!(!c.should_yield(61.0, false, false));
+        assert!(c.should_yield(60.0, false, false));
+
+        // Leading flat 0% segment uses the last leading 0% point (60°C).
+        let flat_zero = Curve::parse("40:0,60:0,70:25").unwrap();
+        assert_eq!(flat_zero.yield_threshold(false), Some(60.0));
+        assert!(flat_zero.should_yield(58.0, false, false));
+        assert!(flat_zero.should_yield(61.5, true, false));
+        assert!(!flat_zero.should_yield(62.0, true, false));
+
+        // Tight segment caps hysteresis to half the gap so it re-engages before the next point.
+        let tight = Curve::parse("60:0,62:20,80:100").unwrap();
+        assert!(tight.should_yield(60.9, true, false));
+        assert!(!tight.should_yield(61.0, true, false));
+
+        // Non-finite temps never trigger yield.
+        assert!(!c.should_yield(f32::NAN, false, false));
+        assert!(!c.should_yield(f32::INFINITY, true, false));
+    }
+
+    #[test]
+    fn curve_yield_nonzero_lowest_point_requires_opt_in() {
+        let c = Curve::default(); // 40:30, 60:60, 90:100
+        assert_eq!(c.yield_threshold(false), None);
+        assert!(!c.should_yield(30.0, false, false));
+        assert!(!c.should_yield(30.0, true, false));
+
+        // With yield_below_min enabled, yields strictly below 40°C and re-engages at 42°C.
+        assert_eq!(c.yield_threshold(true), Some(40.0));
+        assert!(c.should_yield(39.9, false, true));
+        assert!(!c.should_yield(40.0, false, true));
+        assert!(c.should_yield(41.9, true, true));
+        assert!(!c.should_yield(42.0, true, true));
     }
 }

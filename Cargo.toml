@@ -2,6 +2,7 @@
 name = "macfan"
 version = "0.4.1"
 edition = "2024"
+default-run = "macfan"
 
 [dependencies]
 ratatui = { version = "0.30", optional = true }

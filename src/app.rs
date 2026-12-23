@@ -14,8 +14,9 @@ use crate::curve::{Curve, Smoother};
 use crate::fan::{self, Fan, FanMode};
 use crate::persist;
 use crate::plot::Geometry;
+use crate::power::{self, PowerSource};
 use crate::smc::{Smc, is_root};
-use crate::temps::Temps;
+use crate::temps::{TempSource, Temps};
 
 pub const HISTORY_LEN: usize = 240;
 const UNDO_LIMIT: usize = 100;
@@ -27,7 +28,27 @@ const CURVE_RPM_DEADBAND: f32 = 25.0;
 
 pub struct Status {
     pub error: bool,
+    pub sticky: bool,
     pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppConfig {
+    pub curve: Option<Curve>,
+    pub temp_source: TempSource,
+    pub restore_on_battery: bool,
+    pub yield_below_curve: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            curve: None,
+            temp_source: TempSource::default(),
+            restore_on_battery: true,
+            yield_below_curve: false,
+        }
+    }
 }
 
 pub struct App {
@@ -43,6 +64,18 @@ pub struct App {
     pub history: Vec<VecDeque<u64>>,
     pub curve: Curve,
     pub curve_active: bool,
+    /// True while the curve is active but currently yielding control back to macOS
+    /// (allowing fans to drop to 0 RPM at idle).
+    pub curve_yielded: bool,
+    /// Temperature source feeding the fan curve (`cpu/gpu`, `hottest`, or `avg`).
+    pub temp_source: TempSource,
+    /// Current AC / Battery power state.
+    pub power_source: PowerSource,
+    /// When set, unplugging AC power automatically restores fans to macOS control.
+    pub restore_on_battery: bool,
+    /// When set, any curve yields to macOS below its lowest temperature point
+    /// (curves starting at `0%` always auto-yield regardless of this flag).
+    pub yield_below_curve: bool,
     pub curve_input: Option<String>,
     pub plot: Cell<Geometry>,
     pub selected_point: Option<usize>,
@@ -58,6 +91,9 @@ pub struct App {
     last_live_apply: Instant,
     smoother: Smoother,
     controller: Controller,
+    /// True once `macfan` has issued a manual target write and has not yet
+    /// restored all fans to automatic control (covers partial write errors too).
+    touched_hw: bool,
     keep_on_exit: bool,
     needs_refresh: bool,
     last_refresh: Instant,
@@ -71,14 +107,18 @@ impl App {
         temps: Temps,
         model: String,
         controller: Controller,
-        curve: Option<Curve>,
+        config: AppConfig,
     ) -> App {
         let history = fans.iter().map(|_| VecDeque::new()).collect();
         let desired = vec![None; fans.len()];
-        let curve_active = curve.is_some();
-        let curve = curve.or_else(persist::load).unwrap_or_default();
+        let curve_active = config.curve.is_some();
+        let curve = config.curve.or_else(persist::load).unwrap_or_default();
         let mut smoother = Smoother::default();
-        sync_smoother(&mut smoother, temps.hottest().map(|(_, &t)| t), Duration::ZERO);
+        sync_smoother(
+            &mut smoother,
+            temps.reading(config.temp_source),
+            Duration::ZERO,
+        );
         let mut app = App {
             smc,
             fans,
@@ -92,6 +132,11 @@ impl App {
             history,
             curve,
             curve_active,
+            curve_yielded: false,
+            temp_source: config.temp_source,
+            power_source: power::current(),
+            restore_on_battery: config.restore_on_battery,
+            yield_below_curve: config.yield_below_curve,
             curve_input: None,
             plot: Cell::new(Geometry::default()),
             selected_point: None,
@@ -105,6 +150,7 @@ impl App {
             last_live_apply: Instant::now(),
             smoother,
             controller,
+            touched_hw: false,
             keep_on_exit: false,
             needs_refresh: false,
             last_refresh: Instant::now(),
@@ -184,17 +230,30 @@ impl App {
     fn drain_notes(&mut self) -> bool {
         loop {
             match self.controller.rx.try_recv() {
-                Ok(Note::Info(text)) => self.status = Some(Status { error: false, text }),
+                Ok(Note::Info(text)) => {
+                    self.status = Some(Status {
+                        error: false,
+                        sticky: false,
+                        text,
+                    });
+                }
                 Ok(Note::Error { index, text }) => {
                     match index {
                         Some(i) => self.desired[i] = None,
                         None => self.desired.iter_mut().for_each(|d| *d = None),
                     }
                     self.curve_active = false;
-                    self.status = Some(Status { error: true, text });
+                    self.curve_yielded = false;
+                    self.status = Some(Status {
+                        error: true,
+                        sticky: false,
+                        text,
+                    });
                 }
                 Ok(Note::Applied) => {
-                    self.status = None;
+                    if self.status.as_ref().is_some_and(|s| !s.sticky) {
+                        self.status = None;
+                    }
                     self.needs_refresh = true;
                 }
                 Err(TryRecvError::Empty) => return false,
@@ -213,8 +272,50 @@ impl App {
         let dt = self.last_refresh.elapsed();
         self.refresh_fans();
         self.temps.refresh(&self.smc);
-        sync_smoother(&mut self.smoother, self.temps.hottest().map(|(_, &t)| t), dt);
+        sync_smoother(&mut self.smoother, self.temps.reading(self.temp_source), dt);
         self.last_refresh = Instant::now();
+
+        let now_power = power::current();
+        if let Some((prev_power, next_power)) =
+            advance_power_source(&mut self.power_source, now_power)
+        {
+            if should_restore_on_power_change(
+                self.restore_on_battery,
+                prev_power,
+                next_power,
+                self.curve_active,
+                &self.desired,
+                self.touched_hw,
+            ) {
+                let had_manual = self.touched_hw || self.desired.iter().any(Option::is_some);
+                self.curve_active = false;
+                self.curve_yielded = false;
+                self.desired.iter_mut().for_each(|d| *d = None);
+                if had_manual {
+                    self.touched_hw = false;
+                    self.controller.send(Cmd::AllAuto);
+                    self.status = Some(Status {
+                        error: false,
+                        sticky: true,
+                        text: "unplugged (on battery) — restored fans to automatic control".into(),
+                    });
+                } else if self.is_root {
+                    self.status = Some(Status {
+                        error: false,
+                        sticky: true,
+                        text: "unplugged (on battery) — paused fan curve (fans on auto)".into(),
+                    });
+                }
+                return;
+            }
+            if prev_power == PowerSource::Battery
+                && next_power == PowerSource::Ac
+                && self.status.as_ref().is_some_and(|s| s.sticky)
+            {
+                self.status = None;
+            }
+        }
+
         if self.curve_active {
             self.apply_curve(false);
         }
@@ -240,6 +341,9 @@ impl App {
         }
         if self.show_help {
             return handle_help_key(key.code, &mut self.show_help, &mut self.keep_on_exit);
+        }
+        if self.status.as_ref().is_some_and(|s| s.sticky) {
+            self.status = None;
         }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
@@ -268,6 +372,9 @@ impl App {
                 self.curve_input = Some(self.curve.to_input_string());
                 self.status = None;
             }
+            KeyCode::Char('s') => self.cycle_temp_source(),
+            KeyCode::Char('y') => self.toggle_curve_yield(),
+            KeyCode::Char('b') => self.toggle_battery_restore(),
             KeyCode::Char('x') => self.toggle_lock(),
             KeyCode::Char('?') => self.open_help(),
             KeyCode::Char('u') => self.undo(),
@@ -342,6 +449,7 @@ impl App {
                     } else {
                         self.status = Some(Status {
                             error: true,
+                            sticky: false,
                             text: "a fan curve needs at least two points".into(),
                         });
                     }
@@ -419,10 +527,14 @@ impl App {
 
     /// Called once an edit of the curve is finished (not on every drag step).
     fn curve_edited(&mut self) {
-        self.status = None;
+        if self.status.as_ref().is_some_and(|s| !s.sticky) {
+            self.status = None;
+        }
         self.refit_plot();
         persist::save(&self.curve);
         if self.curve_active {
+            // Re-evaluate yield cleanly against the edited curve's threshold.
+            self.curve_yielded = false;
             self.apply_curve(true);
         }
     }
@@ -453,10 +565,15 @@ impl App {
                         self.curve_input = None;
                         self.status = None;
                         self.curve_active = true;
+                        self.curve_yielded = false;
                         self.apply_curve(true);
                     }
                     Err(text) => {
-                        self.status = Some(Status { error: true, text });
+                        self.status = Some(Status {
+                            error: true,
+                            sticky: false,
+                            text,
+                        });
                     }
                 }
             }
@@ -495,6 +612,10 @@ impl App {
 
     fn bump(&mut self, delta: f32) {
         self.curve_active = false;
+        self.curve_yielded = false;
+        if self.is_root {
+            self.touched_hw = true;
+        }
         for i in self.target_indices() {
             let fan = &self.fans[i];
             let base = self.desired[i].unwrap_or(if fan.mode == FanMode::Manual {
@@ -510,9 +631,13 @@ impl App {
 
     fn toggle_mode(&mut self) {
         self.curve_active = false;
+        self.curve_yielded = false;
         let to_manual = self.fans[self.selected].mode != FanMode::Manual;
         for i in self.target_indices() {
             if to_manual {
+                if self.is_root {
+                    self.touched_hw = true;
+                }
                 let fan = &self.fans[i];
                 let rpm = self.desired[i].unwrap_or(fan.actual.max(fan.min));
                 self.desired[i] = Some(rpm);
@@ -521,6 +646,9 @@ impl App {
                 self.desired[i] = None;
                 self.controller.send(Cmd::SetAuto { index: i });
             }
+        }
+        if !to_manual && self.desired.iter().all(Option::is_none) {
+            self.touched_hw = false;
         }
     }
 
@@ -533,19 +661,63 @@ impl App {
         }
     }
 
+    fn cycle_temp_source(&mut self) {
+        self.temp_source = self.temp_source.next();
+        self.smoother.reset();
+        sync_smoother(
+            &mut self.smoother,
+            self.temps.reading(self.temp_source),
+            Duration::ZERO,
+        );
+        if self.curve_active {
+            self.curve_yielded = false;
+            self.apply_curve(true);
+        }
+    }
+
+    fn toggle_curve_yield(&mut self) {
+        self.yield_below_curve = !self.yield_below_curve;
+        if self.curve_active {
+            self.curve_yielded = false;
+            self.apply_curve(true);
+        }
+    }
+
+    fn toggle_battery_restore(&mut self) {
+        self.restore_on_battery = !self.restore_on_battery;
+    }
+
     fn apply_curve(&mut self, immediate: bool) {
-        let Some(hotspot) = self.curve_temp() else {
+        let Some(temp) = self.curve_temp() else {
             self.status = Some(Status {
                 error: true,
+                sticky: false,
                 text: "no readable temperature sensors for fan curve".into(),
             });
             self.curve_active = false;
+            self.curve_yielded = false;
             return;
         };
-        let at_clamp = self.curve.points().first().is_some_and(|p| hotspot <= p.temp)
-            || self.curve.points().last().is_some_and(|p| hotspot >= p.temp);
+        if self
+            .curve
+            .should_yield(temp, self.curve_yielded, self.yield_below_curve)
+        {
+            let needs_auto = self.touched_hw
+                || self.desired.iter().any(Option::is_some)
+                || (!self.curve_yielded && self.fans.iter().any(|f| f.mode == FanMode::Manual));
+            self.desired.iter_mut().for_each(|d| *d = None);
+            self.curve_yielded = true;
+            if needs_auto {
+                self.touched_hw = false;
+                self.controller.send(Cmd::AllAuto);
+            }
+            return;
+        }
+        self.curve_yielded = false;
+        let at_clamp = self.curve.points().first().is_some_and(|p| temp <= p.temp)
+            || self.curve.points().last().is_some_and(|p| temp >= p.temp);
         for i in 0..self.fans.len() {
-            let rpm = self.curve.rpm_for(&self.fans[i], hotspot).round();
+            let rpm = self.curve.rpm_for(&self.fans[i], temp).round();
             if !should_send_curve_target(
                 &self.fans[i],
                 self.desired[i],
@@ -554,6 +726,9 @@ impl App {
             ) {
                 continue;
             }
+            if self.is_root {
+                self.touched_hw = true;
+            }
             self.desired[i] = Some(rpm);
             self.controller.send(Cmd::SetTarget { index: i, rpm });
         }
@@ -561,12 +736,18 @@ impl App {
 
     fn all_auto(&mut self) {
         self.curve_active = false;
+        self.curve_yielded = false;
+        self.touched_hw = false;
         self.desired.iter_mut().for_each(|d| *d = None);
         self.controller.send(Cmd::AllAuto);
     }
 
     fn full_blast(&mut self) {
         self.curve_active = false;
+        self.curve_yielded = false;
+        if self.is_root {
+            self.touched_hw = true;
+        }
         for i in self.target_indices() {
             let rpm = self.fans[i].max;
             self.desired[i] = Some(rpm);
@@ -575,8 +756,36 @@ impl App {
     }
 }
 
-fn sync_smoother(smoother: &mut Smoother, hottest: Option<f32>, dt: Duration) {
-    match hottest {
+/// Updates `state` with `now`, ignoring transient [`PowerSource::Unknown`]
+/// readings so a single failed powerd IPC poll cannot drop an `AC → Battery`
+/// or `Battery → AC` transition.
+fn advance_power_source(
+    state: &mut PowerSource,
+    now: PowerSource,
+) -> Option<(PowerSource, PowerSource)> {
+    if now == PowerSource::Unknown {
+        return None;
+    }
+    let prev = *state;
+    *state = now;
+    (prev != now).then_some((prev, now))
+}
+
+fn should_restore_on_power_change(
+    restore_on_battery: bool,
+    prev: PowerSource,
+    now: PowerSource,
+    curve_active: bool,
+    desired: &[Option<f32>],
+    touched_hw: bool,
+) -> bool {
+    restore_on_battery
+        && power::unplugged(prev, now)
+        && (curve_active || touched_hw || desired.iter().any(Option::is_some))
+}
+
+fn sync_smoother(smoother: &mut Smoother, reading: Option<f32>, dt: Duration) {
+    match reading {
         Some(t) => {
             smoother.update(t, dt);
         }
@@ -748,5 +957,81 @@ mod tests {
         unlocking.target = 0.0;
         assert!(!should_send_curve_target(&unlocking, Some(3000.0), 3015.0, false));
         assert!(should_send_curve_target(&unlocking, Some(3000.0), 3030.0, false));
+    }
+
+    #[test]
+    fn battery_restore_triggers_only_on_unplug_when_controlling_fans() {
+        let manual = [Some(3000.0), None];
+        let untouched = [None, None];
+
+        // AC -> Battery while controlling fans (manual, curve, or partial hw touch) triggers restore.
+        assert!(should_restore_on_power_change(
+            true,
+            PowerSource::Ac,
+            PowerSource::Battery,
+            false,
+            &manual,
+            true,
+        ));
+        assert!(should_restore_on_power_change(
+            true,
+            PowerSource::Ac,
+            PowerSource::Battery,
+            true,
+            &untouched,
+            false,
+        ));
+        assert!(should_restore_on_power_change(
+            true,
+            PowerSource::Ac,
+            PowerSource::Battery,
+            false,
+            &untouched,
+            true,
+        ));
+
+        // Untouched fans (read-only / external state) are never disturbed.
+        assert!(!should_restore_on_power_change(
+            true,
+            PowerSource::Ac,
+            PowerSource::Battery,
+            false,
+            &untouched,
+            false,
+        ));
+
+        // Disabled via --no-battery-restore / `b`: never triggers.
+        assert!(!should_restore_on_power_change(
+            false,
+            PowerSource::Ac,
+            PowerSource::Battery,
+            true,
+            &manual,
+            true,
+        ));
+
+        // Staying on battery (user explicitly engaged fans on battery) does not fight them.
+        assert!(!should_restore_on_power_change(
+            true,
+            PowerSource::Battery,
+            PowerSource::Battery,
+            true,
+            &manual,
+            true,
+        ));
+
+        // Transient PowerSource::Unknown preserves the prior state so AC -> Unknown -> Battery still fires.
+        let mut p = PowerSource::Ac;
+        assert_eq!(advance_power_source(&mut p, PowerSource::Unknown), None);
+        assert_eq!(p, PowerSource::Ac);
+        assert_eq!(
+            advance_power_source(&mut p, PowerSource::Battery),
+            Some((PowerSource::Ac, PowerSource::Battery))
+        );
+        assert_eq!(advance_power_source(&mut p, PowerSource::Unknown), None);
+        assert_eq!(
+            advance_power_source(&mut p, PowerSource::Ac),
+            Some((PowerSource::Battery, PowerSource::Ac))
+        );
     }
 }
