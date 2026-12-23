@@ -54,8 +54,9 @@ Built and tested on an Apple Silicon MacBook Pro (M3 Pro, `Mac15,7`) running mac
 | MacBook Pro M5 Max (`Mac17,11`), macOS 27 | ✅ verified on hardware (lowercase `F0md` key, no unlock needed; `Tf`-setpoint filtering and `--curve` validated) |
 | Apple M5 Ultra (`Mac17,15`), macOS 27 | ✅ verified on hardware (lowercase `F0md` key, no `Ftst`; `Tf`-setpoint filtering validated) |
 | Other M5 Macs with fans | ✅ expected to work (same lowercase `F0md` path, no unlock needed) |
-| Intel Macs | ⚠️ untested — the Intel paths (`fpe2` fixed-point encoding, `FS!` force bitmask, `F0ID` fan names) are implemented but have not been run on real hardware |
-| Fanless Macs (MacBook Air) | ❌ nothing to control; macfan exits with a clear message |
+| MacBook Pro 13" Intel (`MacBookPro16,3`, Core i5-8257U), macOS 15.7.5 | ✅ verified on hardware (`FS!` force bitmask, `fpe2` RPM encoding, Full Blast & Auto restore) |
+| Other Intel Macs with fans | ✅ expected to work (same `FS!` / `fpe2` path) |
+| Fanless Macs (MacBook Air) | ❌ nothing to control; `macfan` exits with a clear message (`macfan-menubar` stays read-only) |
 
 Reading fan state and temperatures never requires privileges. **Writing** fan speeds requires root — that's enforced per-key by the SMC firmware itself, not by macfan.
 
@@ -88,6 +89,34 @@ Optionally install it on your `PATH`:
 ```sh
 sudo cp target/release/macfan /usr/local/bin/
 ```
+
+### Menu bar & GUI app (optional)
+
+An optional native macOS menu bar & GUI binary (`macfan-menubar`) is behind the
+`menubar` Cargo feature — built directly on AppKit/Foundation via `libobjc` with
+zero extra Rust dependencies:
+
+```sh
+cargo build --locked --release --features menubar --bin macfan-menubar
+./target/release/macfan-menubar
+```
+
+Or package it as a standalone menu-bar-only `MacFan.app` (`LSUIElement = true`):
+
+```sh
+./scripts/build-app.sh
+cp -R target/release/MacFan.app /Applications/
+open /Applications/MacFan.app
+```
+
+It shows live fan RPM and key temperatures (hottest sensor, GPU, battery) in
+compact 2-line, single-line, or minimal menu bar layouts, with **Auto**,
+**Custom** (slider + `25%`/`50%`/`75%` presets), and **Full Blast** controls.
+SMC writes invoke the native macOS administrator / Touch ID prompt via
+`osascript` (and properly release `Ftst` on M3/M4 when restoring Auto). Use
+**Quit & Restore Auto** (`⌘Q`) to hand fans back to macOS on exit, or **Quit
+(Keep Settings)** to leave manual speeds active. Continuous fan curves and
+sleep/wake re-assertion remain in the `sudo macfan` TUI.
 
 ### Library use (macOS only)
 
@@ -301,8 +330,10 @@ or just reboot — the SMC resets fan control on its own at startup.
 ```sh
 cargo build --locked
 cargo test --locked                         # library + CLI/plot tests
+cargo test --locked --all-features          # includes macfan-menubar tests
 cargo test --locked --no-default-features   # library only, including sensor failure/recovery
 cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-features --all-targets -- -D warnings
 cargo clippy --locked --no-default-features --all-targets -- -D warnings
 ```
 
@@ -310,6 +341,8 @@ cargo clippy --locked --no-default-features --all-targets -- -D warnings
 |--------|---------|
 | `src/lib.rs` | public library modules; TUI internals stay in the binary |
 | `src/main.rs` | CLI arguments, read-only listing, and terminal startup |
+| `src/bin/macfan_menubar.rs` | optional native AppKit menu bar & GUI app (`--features menubar`) |
+| `scripts/build-app.sh` | packages `macfan-menubar` into a standalone `MacFan.app` bundle |
 | `src/smc.rs` | IOKit FFI, 80-byte SMC protocol, typed key read/write, key enumeration |
 | `src/fan.rs` | fan discovery, mode read/write, RPM encoding (`flt`/`fpe2`), Intel fallbacks |
 | `src/control.rs` | control thread: unlock sequence, retries, re-assertion, restore guarantees |
@@ -333,6 +366,7 @@ Thanks to:
 - [Josh Hansen (@joshhansen)](https://github.com/joshhansen) for the library interface and individual temperature readings in v0.3.0
 - [@hap911](https://github.com/hap911) for M5 Ultra (`Mac17,15`) zone-setpoint filtering in v0.4.0
 - [@mechanical-dance](https://github.com/mechanical-dance) for the curve plot lock, `?` help overlay, narrow footer layout, and M5 Max (`Mac17,11`) verification & zone-setpoint filtering in v0.4.0–v0.4.1
+- [@bayufrd](https://github.com/bayufrd) for the optional native macOS menu bar & GUI app (`macfan-menubar`) and Intel Mac (`MacBookPro16,3`) hardware verification
 - [Nicolás Stuardo Díaz (@nstuardod)](https://github.com/nstuardod) for reporting and motivating the fan curve smoothing improvement in v0.4.0
 
 macfan stands on prior work that mapped this territory:
