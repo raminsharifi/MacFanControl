@@ -17,14 +17,14 @@ Built and tested on an Apple Silicon MacBook Pro (M3 Pro, `Mac15,7`) running mac
 │ █████████████████████░░░░░░░░░░░░░░░ 3354 RPM ░░░░░░░░░░░░░░░░░░░░░░░░  │
 ╰─────────────────────────────────────────────────────────────────────────╯
 ╭─ thermals ───────────────────────────────────────────────────────────────╮
-│ avg 47.7°C   hottest 79.0°C (TCMz)   215 sensors                         │
+│ cpu/gpu 52.4°C   avg 47.7°C   hottest 79.0°C (TCMz)   215 sensors        │
 ╰──────────────────────────────────────────────────────────────────────────╯
 ╭─ Left Fan — rpm history ─────────────────────────────────────────────────╮
 │                                       ▂▄▆█████████████████████████       │
 │ ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▆███████████████████████████       │
 ╰──────────────────────────────────────────────────────────────────────────╯
  fans restore to auto on quit (q) — use Q to keep settings
- ↑↓ select   ←→ ±100   ⇧←→ ±500   m manual/auto   c curve   C edit curve   u undo   D reset   x lock   a all auto   f full blast   space link   r refresh   q quit   Q keep   ? help
+ ↑↓ select   ←→ ±100   ⇧←→ ±500   m manual/auto   c curve   C edit curve   s source   u undo   D reset   x lock   a all auto   f full blast   space link   r refresh   q quit   Q keep   ? help
 ```
 
 > A **fan curve** plot sits between the thermals panel and the RPM history — see [Fan curves](#fan-curves). It is omitted from the sketch above.
@@ -34,8 +34,8 @@ Built and tested on an Apple Silicon MacBook Pro (M3 Pro, `Mac15,7`) running mac
 - **Live dashboard** — per-fan RPM gauge, target, hardware min/max, and mode badge (`AUTO` / `MANUAL` / `CURVE` / `CURVE·AUTO` / `SYSTEM`), refreshed every second
 - **Temperature-response fan curves** — define piecewise-linear `(temp °C, fan %)` curves on the command line or interactively in the TUI, continuously evaluated every second with smoothed CPU/GPU tracking (switchable between `cpu/gpu`, `hottest`, and `avg`) and automatic yield back to macOS at `0%` (or below the lowest curve point) so fans can stop at idle
 - **Battery-friendly unplug handoff** — unplugging AC power automatically restores fans to macOS automatic control so an active curve or manual speed doesn't silently drain your battery (disable with `--no-battery-restore` or `b` in the TUI)
-- **Interactive curve plot** — see the curve and where your smoothed hotspot sits on it, then edit it with the mouse: drag points, click to add, right-click to delete, scroll for ±1%. Changes apply live, can be undone (`u`), reset (`D`), locked against accidental clicks (`x`), and are saved between runs
-- **Full thermal picture** — auto-discovers every readable temperature sensor on your machine (215 on an M3 Pro) and shows the average and the hottest one, so you can see *why* the fans are spinning
+- **Interactive curve plot** — see the curve and where your smoothed curve temperature sits on it, then edit it with the mouse: drag points, click to add, right-click to delete, scroll for ±1%. Changes apply live, can be undone (`u`), reset (`D`), locked against accidental clicks (`x`), and are saved between runs
+- **Full thermal picture** — auto-discovers every readable temperature sensor on your machine (215 on an M3 Pro) and shows CPU/GPU, overall average, and hottest sensor, so you can see *why* the fans are spinning
 - **RPM history sparkline** — a rolling 4-minute graph for the selected fan (shown when the terminal is tall enough)
 - **Linked or independent control** — adjust both fans together (default, matches how MacBook thermals are designed) or each one separately
 - **M3/M4 thermal-manager unlock** — handles the `Ftst` diagnostic unlock that newer Apple Silicon firmware requires before it accepts manual fan control (the same sequence used by [Stats](https://github.com/exelban/stats))
@@ -214,7 +214,7 @@ Inside the TUI you can also press `c` to toggle the curve on/off, `C` to edit th
 | scroll over a point | adjust its fan speed by ±1% |
 | hover | highlight a point and show its °C, % and the RPM it gives the selected fan |
 
-The plot marks the smoothed hotspot temperature driving the curve with a ◆ on the curve (asymmetric exponential moving average — 5 s rise, 10 s fall — with a 25 RPM deadband on periodic updates so brief spikes and idle jitter don't jerk fan speed, while sustained loads still ramp up promptly). The `thermals` panel continues to show the live raw average and hottest reading. Mouse precision is one terminal cell, so use scrolling for exact percentages. Edits only drive the fans while the curve is active (`c`); otherwise they just reshape the curve.
+The plot marks the smoothed temperature driving the curve with a ◆ on the curve (asymmetric exponential moving average — 5 s rise, 10 s fall — with a 25 RPM deadband on periodic updates so brief spikes and idle jitter don't jerk fan speed, while sustained loads still ramp up promptly). The `thermals` panel continues to show the live raw CPU/GPU, average, and hottest readings. Mouse precision is one terminal cell, so use scrolling for exact percentages. Edits only drive the fans while the curve is active (`c`); otherwise they just reshape the curve.
 
 The curve is saved to `~/.config/macfan/curve` after every edit (under `sudo`, in the invoking user's home) and reloaded on the next start. `--curve` overrides the saved curve for that run. Press `u` to undo edits, `D` to reset to the default curve, and `x` to lock or unlock the plot against accidental mouse edits.
 
@@ -365,9 +365,9 @@ cargo clippy --locked --no-default-features --all-targets -- -D warnings
 | `src/control.rs` | control thread: unlock sequence, retries, re-assertion, restore guarantees |
 | `src/persist.rs` | saves the edited curve to `~/.config/macfan/curve` (owned by the invoking user under `sudo`) and reloads it on start |
 | `src/plot.rs` | maps curve coordinates to terminal cells for the plot and mouse editing |
-| `src/curve.rs` | piecewise-linear temperature-response fan curve parser, evaluator, and temperature smoother |
-| `src/temps.rs` | sensor discovery, current individual readings, live aggregates, and retries |
-| `src/app.rs` | TUI state, key and mouse handling, curve undo, plot lock, and curve smoothing |
+| `src/curve.rs` | piecewise-linear temperature-response fan curve parser, evaluator, auto-yield hysteresis, and temperature smoother |
+| `src/temps.rs` | sensor discovery, CPU/GPU classification, current individual readings, live aggregates, and retries |
+| `src/app.rs` | TUI state, key and mouse handling, curve undo, plot lock, curve smoothing, and battery unplug handoff |
 | `src/ui.rs` | ratatui rendering, including the curve plot and `?` help overlay |
 
 The SMC struct layout is locked by a compile-time size assertion and the byte codecs are unit-tested; everything hardware-facing was verified against a live probe of the SMC on real M3 hardware.
@@ -384,6 +384,7 @@ Thanks to:
 - [@hap911](https://github.com/hap911) for M5 Ultra (`Mac17,15`) zone-setpoint filtering in v0.4.0
 - [@mechanical-dance](https://github.com/mechanical-dance) for the curve plot lock, `?` help overlay, narrow footer layout, and M5 Max (`Mac17,11`) verification & zone-setpoint filtering in v0.4.0–v0.4.1
 - [@bayufrd](https://github.com/bayufrd) for the optional native macOS menu bar & GUI app (`macfan-menubar`) and Intel Mac (`MacBookPro16,3`) hardware verification
+- [Morris Ming (@MorrisMing7)](https://github.com/MorrisMing7) for proposing battery unplug auto-restore, CPU/GPU curve temperature tracking, and idle auto-yield in #16
 - [Nicolás Stuardo Díaz (@nstuardod)](https://github.com/nstuardod) for reporting and motivating the fan curve smoothing improvement in v0.4.0
 
 macfan stands on prior work that mapped this territory:
