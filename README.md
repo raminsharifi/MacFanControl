@@ -117,7 +117,34 @@ SMC writes invoke the native macOS administrator / Touch ID prompt via
 `osascript` (and properly release `Ftst` on M3/M4 when restoring Auto). Use
 **Quit & Restore Auto** (`⌘Q`) to hand fans back to macOS on exit, or **Quit
 (Keep Settings)** to leave manual speeds active. Continuous fan curves and
-sleep/wake re-assertion remain in the `sudo macfan` TUI.
+sleep/wake re-assertion remain in the `sudo macfan` TUI (or the headless
+`macfan-daemon` below).
+
+### Headless daemon (optional)
+
+For headless servers or unattended use, an optional `macfan-daemon` binary is
+behind the `daemon` Cargo feature. It compiles with **zero third-party Rust
+crates** (only `std` and Apple system frameworks), runs a continuous fan curve
+without a TTY, and catches `SIGTERM`/`SIGINT` to restore automatic fan control
+on stop or shutdown:
+
+```sh
+cargo build --locked --release --no-default-features --features daemon --bin macfan-daemon
+sudo ./target/release/macfan-daemon --curve 40:30,60:60,70:100 --source cpu-gpu
+```
+
+Supported flags: `--curve [SPEC]`, `--source <cpu-gpu|hottest|avg>`,
+`--curve-yield`, `--no-battery-restore`, `--interval <1-60>`, `--verbose`,
+`--list`, `--auto`, `--version`, and `--help`.
+
+To install it as a macOS `LaunchDaemon` that starts automatically at boot:
+
+```sh
+./scripts/install-daemon.sh --curve 40:30,60:60,70:100 --source cpu-gpu
+```
+
+To inspect the generated plist without installing, pass `--plist-only`; to stop
+and remove the service and binary, run `./scripts/install-daemon.sh --uninstall`.
 
 ### Library use (macOS only)
 
@@ -359,6 +386,8 @@ cargo clippy --locked --no-default-features --all-targets -- -D warnings
 | `src/main.rs` | CLI arguments, read-only listing, and terminal startup |
 | `src/bin/macfan_menubar.rs` | optional native AppKit menu bar & GUI app (`--features menubar`) |
 | `scripts/build-app.sh` | packages `macfan-menubar` into a standalone `MacFan.app` bundle |
+| `src/bin/macfan_daemon.rs` | optional zero-dependency headless fan-curve daemon (`--features daemon`) |
+| `scripts/install-daemon.sh` | builds `macfan-daemon` and installs/uninstalls its macOS LaunchDaemon |
 | `src/smc.rs` | IOKit FFI, 80-byte SMC protocol, typed key read/write, key enumeration |
 | `src/fan.rs` | fan discovery, mode read/write, RPM encoding (`flt`/`fpe2`), Intel fallbacks |
 | `src/power.rs` | macOS AC/battery power-source detection via IOKit Power Sources |
