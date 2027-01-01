@@ -187,9 +187,14 @@ impl Value {
     }
 }
 
+#[cfg(test)]
+type MockCall = Box<dyn Fn(&SmcKeyData) -> Result<SmcKeyData, SmcError> + Send>;
+
 pub struct Smc {
     conn: MachPort,
     info_cache: RefCell<HashMap<u32, KeyInfo>>,
+    #[cfg(test)]
+    mock: Option<MockCall>,
 }
 
 impl Smc {
@@ -211,10 +216,16 @@ impl Smc {
         Ok(Self {
             conn,
             info_cache: RefCell::new(HashMap::new()),
+            #[cfg(test)]
+            mock: None,
         })
     }
 
     fn call(&self, input: &SmcKeyData) -> Result<SmcKeyData, SmcError> {
+        #[cfg(test)]
+        if let Some(mock) = &self.mock {
+            return mock(input);
+        }
         let mut output = SmcKeyData::default();
         let mut out_len = size_of::<SmcKeyData>();
         let kr = unsafe {
@@ -331,6 +342,10 @@ impl Smc {
 
 impl Drop for Smc {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if self.mock.is_some() {
+            return;
+        }
         unsafe { IOServiceClose(self.conn) };
     }
 }
@@ -338,6 +353,37 @@ impl Drop for Smc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Smc {
+        // Keep the real key codecs and worker thread in controller tests.
+        pub(crate) fn mock_fans(
+            io: impl Fn(&str, Option<&[u8]>) -> Result<u8, SmcError> + Send + 'static,
+        ) -> Self {
+            Self {
+                conn: 0,
+                info_cache: RefCell::new(HashMap::new()),
+                mock: Some(Box::new(move |input| {
+                    let key = fourcc_str(input.key);
+                    let mut output = SmcKeyData::default();
+                    match input.data8 {
+                        CMD_READ_KEYINFO => {
+                            let target = key.ends_with("Tg");
+                            output.key_info.data_type =
+                                fourcc(if target { "flt " } else { "ui8 " })?;
+                            output.key_info.data_size = if target { 4 } else { 1 };
+                        }
+                        CMD_READ_BYTES => output.bytes[0] = io(&key, None)?,
+                        CMD_WRITE_BYTES => {
+                            let bytes = &input.bytes[..input.key_info.data_size as usize];
+                            io(&key, Some(bytes))?;
+                        }
+                        _ => return Err(SmcError::BadData),
+                    }
+                    Ok(output)
+                })),
+            }
+        }
+    }
 
     #[test]
     fn fourcc_roundtrip() {

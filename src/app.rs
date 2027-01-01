@@ -22,33 +22,11 @@ pub const HISTORY_LEN: usize = 240;
 const UNDO_LIMIT: usize = 100;
 /// Minimum gap between fan updates while a curve point is being dragged.
 const LIVE_APPLY_EVERY: Duration = Duration::from_millis(120);
-/// Minimum RPM change before a periodic curve refresh writes a new target.
-/// Interactive curve edits and fan min/max limits bypass this deadband.
-const CURVE_RPM_DEADBAND: f32 = 25.0;
 
 pub struct Status {
     pub error: bool,
     pub sticky: bool,
     pub text: String,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct AppConfig {
-    pub curve: Option<Curve>,
-    pub temp_source: TempSource,
-    pub restore_on_battery: bool,
-    pub yield_below_curve: bool,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            curve: None,
-            temp_source: TempSource::default(),
-            restore_on_battery: true,
-            yield_below_curve: false,
-        }
-    }
 }
 
 pub struct App {
@@ -107,18 +85,14 @@ impl App {
         temps: Temps,
         model: String,
         controller: Controller,
-        config: AppConfig,
+        config: crate::cli::Options,
     ) -> App {
         let history = fans.iter().map(|_| VecDeque::new()).collect();
         let desired = vec![None; fans.len()];
         let curve_active = config.curve.is_some();
         let curve = config.curve.or_else(persist::load).unwrap_or_default();
         let mut smoother = Smoother::default();
-        sync_smoother(
-            &mut smoother,
-            temps.reading(config.temp_source),
-            Duration::ZERO,
-        );
+        smoother.sync(temps.reading(config.temp_source), Duration::ZERO);
         let mut app = App {
             smc,
             fans,
@@ -135,7 +109,7 @@ impl App {
             curve_yielded: false,
             temp_source: config.temp_source,
             power_source: power::current(),
-            restore_on_battery: config.restore_on_battery,
+            restore_on_battery: !config.no_battery_restore,
             yield_below_curve: config.yield_below_curve,
             curve_input: None,
             plot: Cell::new(Geometry::default()),
@@ -180,9 +154,9 @@ impl App {
     ) -> Result<(), Box<dyn std::error::Error>> {
         loop {
             if self.drain_notes() {
-                return Err("fan control thread stopped unexpectedly; its safety guard restored \
-                            automatic control — verify with `macfan --list`"
-                    .into());
+                return Err(
+                    "fan control thread stopped unexpectedly — verify with `macfan --list`".into(),
+                );
             }
             if self.last_refresh.elapsed() >= Duration::from_secs(1) {
                 self.refresh();
@@ -272,13 +246,11 @@ impl App {
         let dt = self.last_refresh.elapsed();
         self.refresh_fans();
         self.temps.refresh(&self.smc);
-        sync_smoother(&mut self.smoother, self.temps.reading(self.temp_source), dt);
+        self.smoother.sync(self.temps.reading(self.temp_source), dt);
         self.last_refresh = Instant::now();
 
         let now_power = power::current();
-        if let Some((prev_power, next_power)) =
-            advance_power_source(&mut self.power_source, now_power)
-        {
+        if let Some((prev_power, next_power)) = power::advance(&mut self.power_source, now_power) {
             if should_restore_on_power_change(
                 self.restore_on_battery,
                 prev_power,
@@ -293,17 +265,17 @@ impl App {
                 self.desired.iter_mut().for_each(|d| *d = None);
                 if had_manual {
                     self.touched_hw = false;
-                    self.controller.send(Cmd::AllAuto);
+                    self.controller.release();
                     self.status = Some(Status {
                         error: false,
                         sticky: true,
-                        text: "unplugged (on battery) — restored fans to automatic control".into(),
+                        text: "unplugged (on battery) — returning fans to automatic control".into(),
                     });
                 } else if self.is_root {
                     self.status = Some(Status {
                         error: false,
                         sticky: true,
-                        text: "unplugged (on battery) — paused fan curve (fans on auto)".into(),
+                        text: "unplugged (on battery) — paused fan curve".into(),
                     });
                 }
                 return;
@@ -664,11 +636,8 @@ impl App {
     fn cycle_temp_source(&mut self) {
         self.temp_source = self.temp_source.next();
         self.smoother.reset();
-        sync_smoother(
-            &mut self.smoother,
-            self.temps.reading(self.temp_source),
-            Duration::ZERO,
-        );
+        self.smoother
+            .sync(self.temps.reading(self.temp_source), Duration::ZERO);
         if self.curve_active {
             self.curve_yielded = false;
             self.apply_curve(true);
@@ -702,30 +671,22 @@ impl App {
             .curve
             .should_yield(temp, self.curve_yielded, self.yield_below_curve)
         {
-            let needs_auto = self.touched_hw
-                || self.desired.iter().any(Option::is_some)
-                || (!self.curve_yielded && self.fans.iter().any(|f| f.mode == FanMode::Manual));
-            self.desired.iter_mut().for_each(|d| *d = None);
-            self.curve_yielded = true;
-            if needs_auto {
+            if !self.curve_yielded {
+                self.controller.release();
+                self.desired.fill(None);
                 self.touched_hw = false;
-                self.controller.send(Cmd::AllAuto);
+                self.curve_yielded = true;
             }
             return;
         }
         self.curve_yielded = false;
-        let at_clamp = self.curve.points().first().is_some_and(|p| temp <= p.temp)
-            || self.curve.points().last().is_some_and(|p| temp >= p.temp);
-        for i in 0..self.fans.len() {
-            let rpm = self.curve.rpm_for(&self.fans[i], temp).round();
-            if !should_send_curve_target(
-                &self.fans[i],
-                self.desired[i],
-                rpm,
-                immediate || at_clamp,
-            ) {
+        for (i, fan) in self.fans.iter().enumerate() {
+            let Some(rpm) = self
+                .curve
+                .target_update(fan, self.desired[i], temp, immediate)
+            else {
                 continue;
-            }
+            };
             if self.is_root {
                 self.touched_hw = true;
             }
@@ -756,21 +717,6 @@ impl App {
     }
 }
 
-/// Updates `state` with `now`, ignoring transient [`PowerSource::Unknown`]
-/// readings so a single failed powerd IPC poll cannot drop an `AC → Battery`
-/// or `Battery → AC` transition.
-fn advance_power_source(
-    state: &mut PowerSource,
-    now: PowerSource,
-) -> Option<(PowerSource, PowerSource)> {
-    if now == PowerSource::Unknown {
-        return None;
-    }
-    let prev = *state;
-    *state = now;
-    (prev != now).then_some((prev, now))
-}
-
 fn should_restore_on_power_change(
     restore_on_battery: bool,
     prev: PowerSource,
@@ -782,33 +728,6 @@ fn should_restore_on_power_change(
     restore_on_battery
         && power::unplugged(prev, now)
         && (curve_active || touched_hw || desired.iter().any(Option::is_some))
-}
-
-fn sync_smoother(smoother: &mut Smoother, reading: Option<f32>, dt: Duration) {
-    match reading {
-        Some(t) => {
-            smoother.update(t, dt);
-        }
-        None => smoother.reset(),
-    }
-}
-
-/// Decides whether a curve evaluation should send a new `SetTarget` command.
-///
-/// Periodic ticks suppress sub-deadband jitter so idle temperatures do not cause
-/// constant tiny RPM writes, while interactive curve edits, initial activation,
-/// clamped curve/fan limits, and hardware target drift always apply immediately.
-fn should_send_curve_target(fan: &Fan, desired: Option<f32>, rpm: f32, exact: bool) -> bool {
-    let Some(d) = desired else {
-        return true;
-    };
-    let min = fan.min.max(0.0).round();
-    let max = fan.max.max(min).round();
-    let at_limit = (rpm - min).abs() < 1.0 || (rpm - max).abs() < 1.0;
-    let threshold = if exact || at_limit { 1.0 } else { CURVE_RPM_DEADBAND };
-    let within_deadband = (d - rpm).abs() < threshold;
-    let hw_matches = fan.mode == FanMode::Manual && (fan.target - d).abs() < 1.0;
-    !(within_deadband && (hw_matches || fan.mode != FanMode::Manual))
 }
 
 fn handle_help_key(code: KeyCode, show_help: &mut bool, keep_on_exit: &mut bool) -> bool {
@@ -897,69 +816,6 @@ mod tests {
     }
 
     #[test]
-    fn sync_smoother_resets_on_sensor_dropout_and_reseeds_on_recovery() {
-        let mut s = Smoother::default();
-        sync_smoother(&mut s, Some(50.0), Duration::ZERO);
-        assert_eq!(s.value(), Some(50.0));
-
-        // All sensors fail: smoother must not retain a stale reading.
-        sync_smoother(&mut s, None, Duration::from_secs(1));
-        assert_eq!(s.value(), None);
-
-        // When sensors recover, the fresh reading seeds immediately.
-        sync_smoother(&mut s, Some(78.0), Duration::from_secs(1));
-        assert_eq!(s.value(), Some(78.0));
-    }
-
-    #[test]
-    fn curve_target_deadband_and_overrides() {
-        let fan = Fan {
-            index: 0,
-            name: "Left Fan".into(),
-            min: 1350.0,
-            max: 5349.0,
-            actual: 3000.0,
-            target: 3000.0,
-            mode: FanMode::Manual,
-            md_key: None,
-        };
-
-        // First activation always sends.
-        assert!(should_send_curve_target(&fan, None, 3000.0, false));
-
-        // Small periodic jitter inside deadband is suppressed when hardware matches desired.
-        assert!(!should_send_curve_target(&fan, Some(3000.0), 3024.0, false));
-        assert!(!should_send_curve_target(&fan, Some(3000.0), 2976.0, false));
-
-        // Reaching or exceeding deadband triggers an update.
-        assert!(should_send_curve_target(&fan, Some(3000.0), 3025.0, false));
-        assert!(should_send_curve_target(&fan, Some(3000.0), 2975.0, false));
-
-        // Interactive edits bypass the deadband down to 1 RPM.
-        assert!(should_send_curve_target(&fan, Some(3000.0), 3010.0, true));
-        assert!(!should_send_curve_target(&fan, Some(3000.0), 3000.0, true));
-
-        // Fan min/max limits snap cleanly instead of stopping short.
-        let mut near_max = fan.clone();
-        near_max.target = 5335.0;
-        assert!(should_send_curve_target(&near_max, Some(5335.0), 5349.0, false));
-        near_max.target = 5349.0;
-        assert!(!should_send_curve_target(&near_max, Some(5349.0), 5349.0, false));
-
-        // Hardware target drift in Manual mode forces a re-send even inside deadband.
-        let mut drifted = fan.clone();
-        drifted.target = 2500.0;
-        assert!(should_send_curve_target(&drifted, Some(3000.0), 3005.0, false));
-
-        // While unlocking (mode != Manual), stay quiet inside deadband to avoid flooding.
-        let mut unlocking = fan;
-        unlocking.mode = FanMode::System;
-        unlocking.target = 0.0;
-        assert!(!should_send_curve_target(&unlocking, Some(3000.0), 3015.0, false));
-        assert!(should_send_curve_target(&unlocking, Some(3000.0), 3030.0, false));
-    }
-
-    #[test]
     fn battery_restore_triggers_only_on_unplug_when_controlling_fans() {
         let manual = [Some(3000.0), None];
         let untouched = [None, None];
@@ -1022,15 +878,15 @@ mod tests {
 
         // Transient PowerSource::Unknown preserves the prior state so AC -> Unknown -> Battery still fires.
         let mut p = PowerSource::Ac;
-        assert_eq!(advance_power_source(&mut p, PowerSource::Unknown), None);
+        assert_eq!(power::advance(&mut p, PowerSource::Unknown), None);
         assert_eq!(p, PowerSource::Ac);
         assert_eq!(
-            advance_power_source(&mut p, PowerSource::Battery),
+            power::advance(&mut p, PowerSource::Battery),
             Some((PowerSource::Ac, PowerSource::Battery))
         );
-        assert_eq!(advance_power_source(&mut p, PowerSource::Unknown), None);
+        assert_eq!(power::advance(&mut p, PowerSource::Unknown), None);
         assert_eq!(
-            advance_power_source(&mut p, PowerSource::Ac),
+            power::advance(&mut p, PowerSource::Ac),
             Some((PowerSource::Battery, PowerSource::Ac))
         );
     }

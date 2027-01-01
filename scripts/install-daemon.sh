@@ -3,7 +3,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN_NAME="macfan-daemon"
-INSTALL_BIN="/usr/local/bin/${BIN_NAME}"
+INSTALL_DIR="/Library/PrivilegedHelperTools"
+INSTALL_BIN="${INSTALL_DIR}/${BIN_NAME}"
 LABEL="local.macfan.daemon"
 PLIST_PATH="/Library/LaunchDaemons/${LABEL}.plist"
 LOG_PATH="/var/log/${BIN_NAME}.log"
@@ -15,7 +16,7 @@ usage: $(basename "$0") [OPTIONS] [-- DAEMON_ARGS...]
 Build and install ${BIN_NAME} as a macOS LaunchDaemon (zero third-party crates).
 
 options:
-  --plist-only      print the LaunchDaemon plist XML to stdout and exit
+  --plist-only      build, validate, and print the plist without installing
   --uninstall       stop and remove the LaunchDaemon and installed binary
   -h, --help        show this help message
 
@@ -68,6 +69,36 @@ EOF
 EOF
 }
 
+# A failed query is not proof that the job is absent. launchctl returns
+# 113 (service not found) for a missing service in the system domain.
+stop_service() {
+    local status
+    if sudo /bin/launchctl print "system/${LABEL}" >/dev/null 2>&1; then
+        sudo /bin/launchctl bootout "system/${LABEL}"
+    else
+        status=$?
+        if [[ $status -ne 113 ]]; then
+            echo "error: cannot check ${LABEL} (launchctl status $status)" >&2
+            return "$status"
+        fi
+    fi
+}
+
+# Never point a root LaunchDaemon at a directory another user can replace or write.
+check_directory() {
+    local dir="$1" owner mode
+    if [[ ! -d "$dir" || -L "$dir" ]]; then
+        echo "error: expected a directory at $dir" >&2
+        return 1
+    fi
+    owner="$(/usr/bin/stat -f '%u' "$dir")"
+    mode="$(/usr/bin/stat -f '%Lp' "$dir")"
+    if (( owner != 0 || (8#$mode & 8#022) != 0 )); then
+        echo "error: $dir must be root-owned without group or other write access" >&2
+        return 1
+    fi
+}
+
 MODE="install"
 DAEMON_ARGS=()
 
@@ -77,12 +108,12 @@ while [[ $# -gt 0 ]]; do
             usage
             exit 0
             ;;
-        --plist-only)
-            MODE="plist-only"
-            shift
-            ;;
-        --uninstall)
-            MODE="uninstall"
+        --plist-only|--uninstall)
+            if [[ $MODE != install && $MODE != "${1#--}" ]]; then
+                echo "error: --plist-only and --uninstall are mutually exclusive" >&2
+                exit 1
+            fi
+            MODE="${1#--}"
             shift
             ;;
         --)
@@ -97,22 +128,27 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-case "$MODE" in
-    plist-only)
-        if [[ ${#DAEMON_ARGS[@]} -gt 0 ]]; then
-            render_plist "${DAEMON_ARGS[@]}"
-        else
-            render_plist
-        fi
-        exit 0
-        ;;
-    uninstall)
-        sudo launchctl bootout "system/${LABEL}" 2>/dev/null || true
-        sudo rm -f "$PLIST_PATH" "$INSTALL_BIN"
-        echo "Uninstalled ${LABEL} (${PLIST_PATH} and ${INSTALL_BIN})."
-        exit 0
-        ;;
-esac
+# Bash 3.2 treats an empty array as unset under nounset.
+if [[ ${#DAEMON_ARGS[@]} -gt 0 ]]; then
+    set -- "${DAEMON_ARGS[@]}"
+else
+    set --
+fi
+
+if [[ $MODE == uninstall ]]; then
+    if [[ $# -ne 0 ]]; then
+        echo "error: --uninstall takes no daemon arguments" >&2
+        exit 1
+    fi
+    check_directory /Library/LaunchDaemons
+    if [[ -e "$INSTALL_DIR" || -L "$INSTALL_DIR" ]]; then
+        check_directory "$INSTALL_DIR"
+    fi
+    stop_service
+    sudo /bin/rm -f "$PLIST_PATH" "$INSTALL_BIN"
+    echo "Uninstalled ${LABEL} (${PLIST_PATH} and ${INSTALL_BIN})."
+    exit 0
+fi
 
 if command -v cargo >/dev/null 2>&1; then
     CARGO_BIN="$(command -v cargo)"
@@ -124,20 +160,29 @@ else
 fi
 
 cd "$ROOT"
-"$CARGO_BIN" build --locked --release --no-default-features --features daemon --bin "$BIN_NAME"
+"$CARGO_BIN" build --locked --release --no-default-features --features daemon \
+    --bin "$BIN_NAME" --target-dir "$ROOT/target"
+BUILT_BIN="$ROOT/target/release/$BIN_NAME"
+"$BUILT_BIN" --check-config "$@"
 
 TMP_PLIST="$(mktemp)"
 trap 'rm -f "$TMP_PLIST"' EXIT
-if [[ ${#DAEMON_ARGS[@]} -gt 0 ]]; then
-    render_plist "${DAEMON_ARGS[@]}" > "$TMP_PLIST"
-else
-    render_plist > "$TMP_PLIST"
+render_plist "$@" > "$TMP_PLIST"
+/usr/bin/plutil -lint -s "$TMP_PLIST"
+if [[ $MODE == plist-only ]]; then
+    cat "$TMP_PLIST"
+    exit 0
 fi
 
-sudo install -m 0755 "$ROOT/target/release/${BIN_NAME}" "$INSTALL_BIN"
-sudo install -o root -g wheel -m 0644 "$TMP_PLIST" "$PLIST_PATH"
-sudo launchctl bootout "system/${LABEL}" 2>/dev/null || true
-sudo launchctl bootstrap system "$PLIST_PATH"
+check_directory /Library/LaunchDaemons
+if [[ ! -e "$INSTALL_DIR" && ! -L "$INSTALL_DIR" ]]; then
+    sudo /usr/bin/install -d -o root -g wheel -m 0755 "$INSTALL_DIR"
+fi
+check_directory "$INSTALL_DIR"
+stop_service
+sudo /usr/bin/install -o root -g wheel -m 0755 "$BUILT_BIN" "$INSTALL_BIN"
+sudo /usr/bin/install -o root -g wheel -m 0644 "$TMP_PLIST" "$PLIST_PATH"
+sudo /bin/launchctl bootstrap system "$PLIST_PATH"
 
 echo "Installed and started ${LABEL}"
 echo "  binary: ${INSTALL_BIN}"

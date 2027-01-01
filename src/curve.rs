@@ -1,7 +1,11 @@
 use std::fmt;
 use std::time::Duration;
 
-use crate::fan::Fan;
+use crate::fan::{Fan, FanMode};
+
+/// Minimum RPM change before a periodic curve refresh writes a new target.
+/// Interactive curve edits and fan min/max limits bypass this deadband.
+const CURVE_RPM_DEADBAND: f32 = 25.0;
 
 const MAX_TEMP: f32 = 120.0;
 /// Minimum spacing between neighbouring points, in °C.
@@ -70,6 +74,17 @@ impl Smoother {
         };
         self.value = Some(next);
         self.value
+    }
+
+    /// Drop stale data when a reading is unavailable. The next sample seeds immediately.
+    pub fn sync(&mut self, reading: Option<f32>, dt: Duration) -> Option<f32> {
+        match reading {
+            Some(t) => self.update(t, dt),
+            None => {
+                self.reset();
+                None
+            }
+        }
     }
 
     /// Current smoothed temperature, or `None` if unseeded or after [`Self::reset`].
@@ -249,6 +264,21 @@ impl Curve {
         (min + (max - min) * (pct / 100.0)).clamp(min, max)
     }
 
+    /// A rounded target when the curve needs a hardware update. Snap to the
+    /// endpoints even when the final step is smaller than the RPM deadband.
+    pub fn target_update(
+        &self,
+        fan: &Fan,
+        desired: Option<f32>,
+        temp: f32,
+        immediate: bool,
+    ) -> Option<f32> {
+        let rpm = self.rpm_for(fan, temp).round();
+        let at_clamp = self.points.first().is_some_and(|p| temp <= p.temp)
+            || self.points.last().is_some_and(|p| temp >= p.temp);
+        should_send_curve_target(fan, desired, rpm, immediate || at_clamp).then_some(rpm)
+    }
+
     /// Returns `(threshold_temp, inclusive, next_temp)` when automatic yield to
     /// macOS is active for this curve, or `None` when the curve should always
     /// hold manual control.
@@ -311,6 +341,28 @@ impl Curve {
             .collect::<Vec<_>>()
             .join(", ")
     }
+}
+
+/// Decides whether a curve evaluation should send a new `SetTarget` command.
+///
+/// Periodic ticks suppress sub-deadband jitter so idle temperatures do not cause
+/// constant tiny RPM writes, while interactive curve edits, initial activation,
+/// clamped curve/fan limits, and hardware target drift always apply immediately.
+fn should_send_curve_target(fan: &Fan, desired: Option<f32>, rpm: f32, exact: bool) -> bool {
+    let Some(d) = desired else {
+        return true;
+    };
+    let min = fan.min.max(0.0).round();
+    let max = fan.max.max(min).round();
+    let at_limit = (rpm - min).abs() < 1.0 || (rpm - max).abs() < 1.0;
+    let threshold = if exact || at_limit {
+        1.0
+    } else {
+        CURVE_RPM_DEADBAND
+    };
+    let within_deadband = (d - rpm).abs() < threshold;
+    let hw_matches = fan.mode == FanMode::Manual && (fan.target - d).abs() < 1.0;
+    !(within_deadband && (hw_matches || fan.mode != FanMode::Manual))
 }
 
 impl fmt::Display for Curve {
@@ -376,7 +428,104 @@ fn parse_pct(s: &str) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fan::FanMode;
+
+    #[test]
+    fn sync_smoother_resets_on_sensor_dropout_and_reseeds_on_recovery() {
+        let mut s = Smoother::default();
+        s.sync(Some(50.0), Duration::ZERO);
+        assert_eq!(s.value(), Some(50.0));
+
+        // All sensors fail: smoother must not retain a stale reading.
+        s.sync(None, Duration::from_secs(1));
+        assert_eq!(s.value(), None);
+
+        // When sensors recover, the fresh reading seeds immediately.
+        s.sync(Some(78.0), Duration::from_secs(1));
+        assert_eq!(s.value(), Some(78.0));
+    }
+
+    #[test]
+    fn curve_target_deadband_and_overrides() {
+        let fan = Fan {
+            index: 0,
+            name: "Left Fan".into(),
+            min: 1350.0,
+            max: 5349.0,
+            actual: 3000.0,
+            target: 3000.0,
+            mode: FanMode::Manual,
+            md_key: None,
+        };
+
+        // First activation always sends.
+        assert!(should_send_curve_target(&fan, None, 3000.0, false));
+
+        // Small periodic jitter inside deadband is suppressed when hardware matches desired.
+        assert!(!should_send_curve_target(&fan, Some(3000.0), 3024.0, false));
+        assert!(!should_send_curve_target(&fan, Some(3000.0), 2976.0, false));
+
+        // Reaching or exceeding deadband triggers an update.
+        assert!(should_send_curve_target(&fan, Some(3000.0), 3025.0, false));
+        assert!(should_send_curve_target(&fan, Some(3000.0), 2975.0, false));
+
+        // Interactive edits bypass the deadband down to 1 RPM.
+        assert!(should_send_curve_target(&fan, Some(3000.0), 3010.0, true));
+        assert!(!should_send_curve_target(&fan, Some(3000.0), 3000.0, true));
+
+        // Fan min/max limits snap cleanly instead of stopping short.
+        let mut near_max = fan.clone();
+        near_max.target = 5335.0;
+        assert!(should_send_curve_target(
+            &near_max,
+            Some(5335.0),
+            5349.0,
+            false
+        ));
+        near_max.target = 5349.0;
+        assert!(!should_send_curve_target(
+            &near_max,
+            Some(5349.0),
+            5349.0,
+            false
+        ));
+
+        // A clamped endpoint can be away from either hardware RPM limit.
+        let curve = Curve::parse("40:30,60:60").unwrap();
+        let endpoint = curve.rpm_for(&fan, 60.0).round();
+        let mut near_end = fan.clone();
+        near_end.target = endpoint - 10.0;
+        assert_eq!(
+            curve.target_update(&near_end, Some(near_end.target), 61.0, false),
+            Some(endpoint)
+        );
+
+        // Hardware target drift in Manual mode forces a re-send even inside deadband.
+        let mut drifted = fan.clone();
+        drifted.target = 2500.0;
+        assert!(should_send_curve_target(
+            &drifted,
+            Some(3000.0),
+            3005.0,
+            false
+        ));
+
+        // While unlocking (mode != Manual), stay quiet inside deadband to avoid flooding.
+        let mut unlocking = fan;
+        unlocking.mode = FanMode::System;
+        unlocking.target = 0.0;
+        assert!(!should_send_curve_target(
+            &unlocking,
+            Some(3000.0),
+            3015.0,
+            false
+        ));
+        assert!(should_send_curve_target(
+            &unlocking,
+            Some(3000.0),
+            3030.0,
+            false
+        ));
+    }
 
     #[test]
     fn piecewise_linear_interpolation() {

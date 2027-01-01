@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -25,6 +25,7 @@ pub enum Note {
 enum Desired {
     Untouched,
     Auto,
+    Releasing,
     Manual(f32),
 }
 
@@ -40,64 +41,84 @@ const FTST_RETRIES: u32 = 100;
 const TG_RETRIES: u32 = 10;
 const WRITE_RETRY_DELAY: Duration = Duration::from_millis(50);
 
+// Release is a barrier in the command stream. Its interrupt is visible before
+// the worker reaches it, including during an unlock or a retry.
+enum Request {
+    Command(Cmd),
+    Release,
+}
+
 pub struct Controller {
-    tx: Option<Sender<Cmd>>,
+    tx: Option<Sender<Request>>,
     pub rx: Receiver<Note>,
-    quit: Arc<AtomicBool>,
+    interrupts: Arc<AtomicUsize>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl Controller {
     pub fn spawn(fans: Vec<Fan>) -> Result<Controller, SmcError> {
-        let smc = Smc::open()?;
-        let quit = Arc::new(AtomicBool::new(false));
+        Ok(Self::with_smc(fans, Smc::open()?))
+    }
+
+    fn with_smc(fans: Vec<Fan>, smc: Smc) -> Controller {
+        let interrupts = Arc::new(AtomicUsize::new(0));
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (note_tx, note_rx) = mpsc::channel();
-        let worker_quit = quit.clone();
+        let worker_interrupts = interrupts.clone();
         let handle = thread::spawn(move || {
             Worker {
                 smc,
                 desired: vec![Desired::Untouched; fans.len()],
                 fans,
                 notes: note_tx,
-                quit: worker_quit,
+                interrupts: worker_interrupts,
                 ftst_held: false,
-                restoring: false,
                 keep: false,
             }
             .run(cmd_rx)
         });
-        Ok(Controller {
+        Controller {
             tx: Some(cmd_tx),
             rx: note_rx,
-            quit,
+            interrupts,
             handle: Some(handle),
-        })
+        }
+    }
+
+    /// Cancel pending writes and hand back only fans this worker touched.
+    /// Unlike explicit AllAuto, a successful handoff stops reasserting modes.
+    pub fn release(&self) {
+        if let Some(tx) = &self.tx {
+            // Count barriers so two quick pauses cannot clear each other's interrupt.
+            self.interrupts.fetch_add(1, Ordering::Relaxed);
+            let _ = tx.send(Request::Release);
+        }
     }
 
     pub fn send(&self, cmd: Cmd) {
         if matches!(cmd, Cmd::QuitRestore | Cmd::QuitKeep) {
-            self.quit.store(true, Ordering::Relaxed);
+            self.interrupts.fetch_add(1, Ordering::Relaxed);
         }
         if let Some(tx) = &self.tx {
-            let _ = tx.send(cmd);
+            let _ = tx.send(Request::Command(cmd));
         }
     }
 }
 
 impl Drop for Controller {
     fn drop(&mut self) {
-        self.quit.store(true, Ordering::Relaxed);
+        self.interrupts.fetch_add(1, Ordering::Relaxed);
         drop(self.tx.take());
         if let Some(handle) = self.handle.take()
-            && let Err(payload) = handle.join() {
-                let msg = payload
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".into());
-                eprintln!("macfan: fan control thread panicked: {msg}");
-            }
+            && let Err(payload) = handle.join()
+        {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".into());
+            eprintln!("macfan: fan control thread panicked: {msg}");
+        }
     }
 }
 
@@ -106,9 +127,8 @@ struct Worker {
     fans: Vec<Fan>,
     desired: Vec<Desired>,
     notes: Sender<Note>,
-    quit: Arc<AtomicBool>,
+    interrupts: Arc<AtomicUsize>,
     ftst_held: bool,
-    restoring: bool,
     keep: bool,
 }
 
@@ -121,22 +141,28 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    fn run(mut self, cmds: Receiver<Cmd>) {
+    fn run(mut self, cmds: Receiver<Request>) {
         loop {
             match cmds.recv_timeout(Duration::from_secs(2)) {
-                Ok(Cmd::QuitKeep) => {
+                Ok(Request::Command(Cmd::QuitKeep)) => {
                     self.keep = true;
                     return;
                 }
-                Ok(Cmd::QuitRestore) | Err(RecvTimeoutError::Disconnected) => return,
-                Ok(cmd) => self.handle(cmd),
+                Ok(Request::Command(Cmd::QuitRestore)) | Err(RecvTimeoutError::Disconnected) => {
+                    return;
+                }
+                Ok(Request::Release) => {
+                    self.interrupts.fetch_sub(1, Ordering::Relaxed);
+                    self.restore_all();
+                }
+                Ok(Request::Command(cmd)) => self.handle(cmd),
                 Err(RecvTimeoutError::Timeout) => self.reassert(),
             }
         }
     }
 
     fn interrupted(&self) -> bool {
-        !self.restoring && self.quit.load(Ordering::Relaxed)
+        self.interrupts.load(Ordering::Relaxed) != 0
     }
 
     fn wait(&self, d: Duration) -> bool {
@@ -185,7 +211,14 @@ impl Worker {
         }
         let fan = &self.fans[index];
         let rpm = rpm.clamp(fan.min.max(0.0), fan.max);
+        if fan::read_mode(&self.smc, fan) == FanMode::Manual {
+            // Another tool may own this fan. Claim it only if our write lands.
+            self.write_tg(index, rpm)?;
+            self.desired[index] = Desired::Manual(rpm);
+            return Ok(());
+        }
         self.engage_manual(index)?;
+        // The mode write alone makes us responsible, even if the target fails.
         self.desired[index] = Desired::Manual(rpm);
         self.write_tg(index, rpm)
     }
@@ -195,8 +228,7 @@ impl Worker {
             return Err(WErr::Interrupted);
         }
         self.desired[index] = Desired::Auto;
-        fan_to_auto(&self.smc, &self.fans[index])
-            .map_err(|e| werr(&e, "disable manual mode"))?;
+        fan_to_auto(&self.smc, &self.fans[index]).map_err(|e| werr(&e, "disable manual mode"))?;
         self.maybe_release_ftst();
         Ok(())
     }
@@ -218,8 +250,8 @@ impl Worker {
     }
 
     fn engage_manual(&mut self, index: usize) -> Result<(), WErr> {
-        if fan::read_mode(&self.smc, &self.fans[index]) == FanMode::Manual {
-            return Ok(());
+        if self.interrupted() {
+            return Err(WErr::Interrupted);
         }
         match fan::write_mode(&self.smc, &self.fans[index], true) {
             Ok(()) => Ok(()),
@@ -236,6 +268,9 @@ impl Worker {
                     return Err(WErr::Interrupted);
                 }
                 for attempt in 0..MODE_RETRIES {
+                    if self.interrupted() {
+                        return Err(WErr::Interrupted);
+                    }
                     match fan::write_mode(&self.smc, &self.fans[index], true) {
                         Ok(()) => return Ok(()),
                         Err(e) if attempt + 1 == MODE_RETRIES => {
@@ -255,8 +290,7 @@ impl Worker {
 
     fn write_tg(&self, index: usize, rpm: f32) -> Result<(), WErr> {
         let key = fan::tg_key(&self.fans[index]);
-        let data =
-            fan::encode_rpm(&self.smc, &key, rpm).map_err(|e| werr(&e, "encode target"))?;
+        let data = fan::encode_rpm(&self.smc, &key, rpm).map_err(|e| werr(&e, "encode target"))?;
         self.write_retry(&key, &data, TG_RETRIES)
             .map_err(|e| werr(&e, "set target speed"))
     }
@@ -269,24 +303,34 @@ impl Worker {
         if !self.ftst_held {
             return;
         }
-        let any_desired_manual = self.desired.iter().any(|d| matches!(d, Desired::Manual(_)));
-        let any_hw_manual = self
-            .fans
+        if self
+            .desired
             .iter()
-            .any(|f| fan::read_mode(&self.smc, f) == FanMode::Manual);
-        if !any_desired_manual && !any_hw_manual {
-            let _ = self.smc.write("Ftst", &[0]);
-            self.ftst_held = false;
+            .any(|d| matches!(d, Desired::Manual(_) | Desired::Releasing))
+            || self
+                .fans
+                .iter()
+                .any(|f| fan::read_mode(&self.smc, f) == FanMode::Manual)
+        {
+            return;
+        }
+        match self.smc.write("Ftst", &[0]) {
+            Ok(()) => self.ftst_held = false,
+            Err(e) => self.report_restore_error(format!("could not release Ftst: {e}")),
         }
     }
 
     fn reassert(&mut self) {
-        if self.quit.load(Ordering::Relaxed) {
-            return;
-        }
         for index in 0..self.fans.len() {
+            if self.interrupted() {
+                return;
+            }
             let outcome = match self.desired[index] {
                 Desired::Untouched => continue,
+                Desired::Releasing => {
+                    self.release_fan(index);
+                    continue;
+                }
                 Desired::Manual(rpm) => {
                     if fan::read_mode(&self.smc, &self.fans[index]) == FanMode::Manual {
                         continue;
@@ -302,12 +346,8 @@ impl Worker {
                     if fan::read_mode(&self.smc, &self.fans[index]) != FanMode::Manual {
                         continue;
                     }
-                    let result = fan_to_auto(&self.smc, &self.fans[index])
-                        .map_err(|e| werr(&e, "disable manual mode"));
-                    if result.is_ok() {
-                        self.maybe_release_ftst();
-                    }
-                    result
+                    fan_to_auto(&self.smc, &self.fans[index])
+                        .map_err(|e| werr(&e, "disable manual mode"))
                 }
             };
             match outcome {
@@ -323,21 +363,38 @@ impl Worker {
                 }
             }
         }
+        self.maybe_release_ftst();
+    }
+
+    fn report_restore_error(&self, text: String) {
+        if self.interrupted() {
+            // On shutdown the receiver may already be going away.
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "macfan: {text}");
+        } else {
+            let _ = self.notes.send(Note::Error { index: None, text });
+        }
+    }
+
+    fn release_fan(&mut self, index: usize) {
+        let fan = &self.fans[index];
+        match fan_to_auto(&self.smc, fan) {
+            Ok(()) => self.desired[index] = Desired::Untouched,
+            Err(e) => {
+                // Retry on the next reassertion without ever restoring the old target.
+                self.desired[index] = Desired::Releasing;
+                self.report_restore_error(format!("could not restore {}: {e}", fan.name));
+            }
+        }
     }
 
     fn restore_all(&mut self) {
-        self.restoring = true;
         for index in 0..self.fans.len() {
             if self.desired[index] != Desired::Untouched {
-                let _ = fan_to_auto(&self.smc, &self.fans[index]);
-                self.desired[index] = Desired::Untouched;
+                self.release_fan(index);
             }
         }
-        if self.ftst_held {
-            let _ = self.smc.write("Ftst", &[0]);
-            self.ftst_held = false;
-        }
-        self.restoring = false;
+        self.maybe_release_ftst();
     }
 }
 
@@ -398,10 +455,98 @@ pub fn force_auto(smc: &Smc, fans: &[Fan]) -> Vec<String> {
     if problems.is_empty()
         && smc.exists("Ftst")
         && smc.read("Ftst").ok().and_then(|v| v.as_u32()) == Some(1)
-        && let Err(e) = smc.write("Ftst", &[0]) {
-            problems.push(format!(
-                "could not release thermal-manager unlock (Ftst): {e}"
+        && let Err(e) = smc.write("Ftst", &[0])
+    {
+        problems.push(format!(
+            "could not release thermal-manager unlock (Ftst): {e}"
+        ));
+    }
+    problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn fan(index: u32) -> Fan {
+        Fan {
+            index,
+            name: format!("Fan {index}"),
+            min: 1000.0,
+            max: 5000.0,
+            actual: 0.0,
+            target: 0.0,
+            mode: FanMode::Auto,
+            md_key: Some(format!("F{index}md")),
+        }
+    }
+
+    #[test]
+    fn release_interrupts_unlock_discards_stale_targets_and_allows_resume() {
+        let (tx, writes) = mpsc::channel();
+        let locked = Cell::new(true);
+        let smc = Smc::mock_fans(move |key, data| {
+            if let Some(bytes) = data {
+                if key == "F0md" && bytes == [1] && locked.replace(false) {
+                    return Err(SmcError::SmcResult(0x82));
+                }
+                tx.send((key.to_string(), bytes.to_vec())).unwrap();
+            }
+            Ok(0)
+        });
+        let controller = Controller::with_smc(vec![fan(0)], smc);
+        let target = |rpm| Cmd::SetTarget { index: 0, rpm };
+        let next = || writes.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        controller.send(target(2333.0));
+        assert_eq!(next(), ("Ftst".into(), vec![1]));
+        controller.send(target(2500.0));
+        controller.release();
+        // The 3 s unlock delay must be interrupted. Neither pending RPM may land.
+        assert_eq!(next(), ("Ftst".into(), vec![0]));
+        controller.send(target(3500.0));
+        assert_eq!(next(), ("F0md".into(), vec![1]));
+        assert_eq!(next(), ("F0Tg".into(), 3500f32.to_le_bytes().to_vec()));
+        controller.release();
+        assert_eq!(next(), ("F0md".into(), vec![0]));
+        assert_eq!(next(), ("F0Tg".into(), vec![0; 4]));
+        drop(controller);
+        assert!(
+            writes.try_recv().is_err(),
+            "exit must leave released fans alone"
+        );
+    }
+
+    #[test]
+    fn release_covers_partial_writes_but_leaves_external_manual_fans_alone() {
+        let (tx, modes) = mpsc::channel();
+        let smc = Smc::mock_fans(move |key, data| {
+            if let Some(bytes) = data {
+                if key.ends_with("Tg") && bytes != [0; 4] {
+                    return Err(SmcError::NotPrivileged);
+                }
+                if key.ends_with("md") {
+                    tx.send((key.to_string(), bytes[0])).unwrap();
+                }
+            }
+            // Fan 1 was already in manual mode when this controller started.
+            Ok(u8::from(key == "F1md"))
+        });
+        let controller = Controller::with_smc(vec![fan(0), fan(1)], smc);
+        controller.release();
+        for index in 0..2 {
+            controller.send(Cmd::SetTarget { index, rpm: 2000.0 });
+            assert!(matches!(
+                controller.rx.recv_timeout(Duration::from_secs(2)),
+                Ok(Note::Error { .. })
             ));
         }
-    problems
+        controller.release();
+        drop(controller);
+        assert_eq!(
+            modes.iter().collect::<Vec<_>>(),
+            vec![("F0md".into(), 1), ("F0md".into(), 0)]
+        );
+    }
 }

@@ -2,7 +2,7 @@
 
 **A fast, safe, dependency-light terminal UI for controlling your Mac's fans.**
 
-macfan talks directly to the SMC (System Management Controller) through IOKit — no kernel extensions, no background daemons, no Electron. One Rust binary that shows live fan RPM and temperatures, lets you pin fan speeds with a couple of keystrokes, and restores automatic fan control on normal quit, UI errors, and unwinding panics unless you explicitly choose to keep your settings.
+macfan talks directly to the SMC (System Management Controller) through IOKit — no kernel extensions, no required background services, no Electron. One Rust binary that shows live fan RPM and temperatures, lets you pin fan speeds with a couple of keystrokes, and restores automatic fan control on normal quit, UI errors, and unwinding panics unless you explicitly choose to keep your settings.
 
 Built and tested on an Apple Silicon MacBook Pro (M3 Pro, `Mac15,7`) running macOS 26, including the M3/M4-generation thermal-manager unlock that most older fan tools don't handle.
 
@@ -43,7 +43,7 @@ Built and tested on an Apple Silicon MacBook Pro (M3 Pro, `Mac15,7`) running mac
 - **Automatic cleanup** — attempts to restore automatic control on normal quit, UI errors, unwinding panics, and `Ctrl-C`; `Q` explicitly keeps manual settings. Forced termination and hardware write failures can prevent cleanup (see [Safety design](#safety-design))
 - **Read-only mode** — run without `sudo` to just watch fans and temperatures
 - **Reusable Rust library** — use fan control, SMC access, curves, and individual temperature readings without the terminal UI by disabling default features
-- **No extra services to install** — one binary using macOS system frameworks; [ratatui](https://github.com/ratatui/ratatui) is the only direct Rust dependency and is optional for library consumers
+- **No required services** — one binary using macOS system frameworks; [ratatui](https://github.com/ratatui/ratatui) is the only direct Rust dependency and is optional for library consumers
 
 ## Compatibility
 
@@ -117,38 +117,58 @@ SMC writes invoke the native macOS administrator / Touch ID prompt via
 `osascript` (and properly release `Ftst` on M3/M4 when restoring Auto). Use
 **Quit & Restore Auto** (`⌘Q`) to hand fans back to macOS on exit, or **Quit
 (Keep Settings)** to leave manual speeds active. Continuous fan curves and
-sleep/wake re-assertion remain in the `sudo macfan` TUI (or the headless
-`macfan-daemon` below).
+sleep/wake re-assertion are available in the `sudo macfan` TUI and the optional
+headless daemon.
 
 ### Headless daemon (optional)
 
-For headless servers or unattended use, an optional `macfan-daemon` binary is
-behind the `daemon` Cargo feature. It compiles with **zero third-party Rust
-crates** (only `std` and Apple system frameworks), runs a continuous fan curve
-without a TTY, and catches `SIGTERM`/`SIGINT` to restore automatic fan control
-on stop or shutdown:
+The optional `macfan-daemon` runs a continuous fan curve without a TTY. Build
+with only the `daemon` feature to use **zero third-party Rust crates**. Run it
+in the foreground first to check the curve on your Mac.
 
 ```sh
 cargo build --locked --release --no-default-features --features daemon --bin macfan-daemon
-sudo ./target/release/macfan-daemon --curve 40:30,60:60,70:100 --source cpu-gpu
+sudo ./target/release/macfan-daemon --curve 40:30,60:60,70:100 --source cpu-gpu --verbose
 ```
 
-Supported flags: `--curve [SPEC]`, `--source <cpu-gpu|hottest|avg>`,
-`--curve-yield`, `--no-battery-restore`, `--interval <1-60>`, `--verbose`,
-`--list`, `--auto`, `--version`, and `--help`.
+The daemon uses the same [fan curves](#fan-curves), temperature sources,
+smoothing, 25 RPM deadband and yield threshold as the TUI. Without a curve
+specification it uses the built-in default. `--interval` sets the polling
+period in seconds (1–60, default 1). `--verbose` logs the raw and smoothed
+temperatures with each requested target.
 
-To install it as a macOS `LaunchDaemon` that starts automatically at boot:
+- On `SIGTERM` or `SIGINT`, the daemon interrupts pending writes and attempts
+  to return the fans it controlled to macOS.
+- If all readings disappear, it releases control and resumes on a fresh sample.
+  If startup finds no sensors, it retries discovery at the first poll at least
+  five seconds after the previous scan.
+- Unplugging AC pauses control until AC returns. Use `--no-battery-restore`
+  to keep controlling the fans on battery. Starting on battery still works.
+  A curve that already yielded keeps its hysteresis across either pause.
+
+To start at boot, run the installer as your normal user. Both preview and
+installation build the binary, check the arguments without accessing the SMC
+and validate the plist. Only installation and removal use `sudo`.
 
 ```sh
+./scripts/install-daemon.sh --plist-only --curve 40:30,60:60,70:100 --source cpu-gpu
 ./scripts/install-daemon.sh --curve 40:30,60:60,70:100 --source cpu-gpu
 ```
 
-To inspect the generated plist without installing, pass `--plist-only`; to stop
-and remove the service and binary, run `./scripts/install-daemon.sh --uninstall`.
+The service runs `/Library/PrivilegedHelperTools/macfan-daemon` as root
+using `/Library/LaunchDaemons/local.macfan.daemon.plist`. Output goes to
+`/var/log/macfan-daemon.log`. Run `./scripts/install-daemon.sh --uninstall`
+to stop and remove the service and binary before switching to another fan
+controller.
+
+Use `./target/release/macfan-daemon --check-config [OPTIONS]` to validate service arguments
+separately. The one-shot commands `--list`, `--auto`, `--version` and `--help`
+are for direct use only. Explicit `sudo ./target/release/macfan-daemon --auto` resets **all**
+fans, including those set by other tools.
 
 ### Library use (macOS only)
 
-The library exposes `control`, `curve`, `fan`, `power`, `smc`, and `temps`. The `tui`
+The library exposes `control`, `curve`, `fan`, `hardware`, `power`, `smc`, and `temps`. The `tui`
 feature is enabled by default and builds the terminal application. Library-only
 consumers can omit the terminal dependencies:
 
@@ -159,7 +179,9 @@ macfan = { git = "https://github.com/raminsharifi/MacFanControl.git", tag = "v0.
 
 This library requires macOS; cross-platform applications should use the
 macOS-specific dependency section above and gate their macfan calls accordingly.
-Dropping a `control::Controller` restores automatic fan control by default.
+Dropping a `control::Controller` attempts to restore automatic fan control by default.
+`Controller::release()` cancels pending targets and asks the worker to restore
+only the fans it touched. The same controller can accept new targets afterward.
 `smc::Smc::write` is a low-level SMC key write operation; writes require root
 and callers are responsible for choosing appropriate keys and values.
 
@@ -191,8 +213,9 @@ individual readings are available through the library.
 On Apple M5 Ultra (`Mac17,15`) and M5 Max (`Mac17,11`) the `Tf<digit>6` keys are per-zone thermal
 *setpoints*, not measurements: they hold constant under load and would otherwise
 dominate `hottest()` and drive a curve to maximum RPM. `Temps::drop_zone_setpoints()`
-excludes them from `avg()`/`hottest()`. The CLI applies this automatically on those
-models only; other Macs keep the default sensor set, so their behaviour is unchanged.
+excludes them from `avg()`/`hottest()`. All three binaries use `hardware::discover_temps()` to
+apply this filter on those models only. `Temps::discover()` preserves the full
+sensor set for library callers.
 
 For driving a `curve::Curve` without reacting to brief single-sample spikes,
 `curve::Smoother` provides a continuous-time asymmetric exponential moving average
@@ -339,10 +362,10 @@ Manual fan control overrides macOS thermal management, so the failure modes were
 - **Restore on supported exit paths.** The control thread attempts to restore automatic mode from a `Drop` guard on normal quit, UI errors, and unwinding panics. An explicit `Q` ("quit keeping settings") skips it. Forced process termination and failed SMC writes can prevent restoration.
 - **`Ftst` is released conservatively.** The unlock flag is cleared only after every fan is back under automatic control, and only if macfan set it in the first place — leaving it stuck at `1` would partially inhibit macOS thermal management.
 - **Intent is tracked eagerly.** The moment a mode write lands on the hardware, the fan is marked dirty — so even if the very next write fails, the exit-restore still covers it. A fan can never be silently stranded in manual mode.
-- **Current temperature readings only.** Failed or implausible samples are excluded rather than reused. If no readings remain, curve evaluation stops with an error; this does not automatically restore fan control, so use `a` or quit with `q` to restore automatic control.
+- **Current temperature readings only.** Failed or implausible samples are excluded rather than reused. If no readings remain, the TUI stops the curve and shows an error. Press `a` or quit with `q` to restore automatic control. The headless daemon requests automatic control immediately and resumes the curve when readings recover.
 - **Targets are clamped** to the firmware-reported `F0Mn`–`F0Mx` range, and `F0Mx`/`F0Mn` themselves are never written.
 - **Quit is interruptible.** Pressing `q` mid-unlock aborts the retry loops within ~50 ms instead of queueing behind them.
-- **External state is respected.** macfan only restores fans *it* touched — if another fan tool set something, exit leaves it alone.
+- **External state is respected.** Automatic handoffs and exit restore only fans macfan touched. An explicit all-auto command resets every fan.
 
 If macfan is ever killed in a way nothing can survive (`kill -9`, power loss), run:
 
@@ -373,7 +396,9 @@ or just reboot — the SMC resets fan control on its own at startup.
 ```sh
 cargo build --locked
 cargo test --locked                         # library + CLI/plot tests
-cargo test --locked --all-features          # includes macfan-menubar tests
+cargo test --locked --all-features          # includes menu bar and daemon tests
+cargo test --locked --no-default-features --features daemon
+./scripts/test-install-daemon.sh             # uses a stand-in for sudo
 cargo test --locked --no-default-features   # library only, including sensor failure/recovery
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-features --all-targets -- -D warnings
@@ -383,7 +408,9 @@ cargo clippy --locked --no-default-features --all-targets -- -D warnings
 | Module | Purpose |
 |--------|---------|
 | `src/lib.rs` | public library modules; TUI internals stay in the binary |
-| `src/main.rs` | CLI arguments, read-only listing, and terminal startup |
+| `src/main.rs` | terminal startup and cleanup |
+| `src/cli.rs` | shared TUI and daemon CLI parsing, listing, configuration checks and explicit auto restore |
+| `src/hardware.rs` | Mac model identification and hardware-specific sensor filtering |
 | `src/bin/macfan_menubar.rs` | optional native AppKit menu bar & GUI app (`--features menubar`) |
 | `scripts/build-app.sh` | packages `macfan-menubar` into a standalone `MacFan.app` bundle |
 | `src/bin/macfan_daemon.rs` | optional zero-dependency headless fan-curve daemon (`--features daemon`) |
@@ -394,7 +421,7 @@ cargo clippy --locked --no-default-features --all-targets -- -D warnings
 | `src/control.rs` | control thread: unlock sequence, retries, re-assertion, restore guarantees |
 | `src/persist.rs` | saves the edited curve to `~/.config/macfan/curve` (owned by the invoking user under `sudo`) and reloads it on start |
 | `src/plot.rs` | maps curve coordinates to terminal cells for the plot and mouse editing |
-| `src/curve.rs` | piecewise-linear temperature-response fan curve parser, evaluator, auto-yield hysteresis, and temperature smoother |
+| `src/curve.rs` | piecewise-linear temperature-response fan curve parser, evaluator, auto-yield hysteresis, temperature smoother and RPM deadband |
 | `src/temps.rs` | sensor discovery, CPU/GPU classification, current individual readings, live aggregates, and retries |
 | `src/app.rs` | TUI state, key and mouse handling, curve undo, plot lock, curve smoothing, and battery unplug handoff |
 | `src/ui.rs` | ratatui rendering, including the curve plot and `?` help overlay |

@@ -199,6 +199,11 @@ impl Temps {
         }
     }
 
+    /// Whether refresh can retry known keys, even if every current sample failed.
+    pub fn has_sensor_keys(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
     pub fn sensor_count(&self) -> usize {
         self.temps.len()
     }
@@ -226,7 +231,11 @@ fn mean_matching(temps: &HashMap<String, f32>, pred: fn(&str) -> bool) -> Option
             count += 1;
         }
     }
-    (count > 0).then(|| sum / count as f32)
+    if count == 0 {
+        None
+    } else {
+        Some(sum / count as f32)
+    }
 }
 
 #[cfg(test)]
@@ -290,6 +299,10 @@ mod tests {
         let mut temps = temperatures();
         temps.refresh_with(|_| None);
         assert_eq!(temps.sensor_count(), 0);
+        assert!(
+            temps.has_sensor_keys(),
+            "refresh can still retry known sensors"
+        );
         assert_eq!(temps.avg(), 0.0);
         assert!(temps.hottest().is_none());
         temps.refresh_with(|_| Some(65.0));
