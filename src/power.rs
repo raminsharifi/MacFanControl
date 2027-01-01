@@ -71,6 +71,18 @@ pub fn current() -> PowerSource {
     }
 }
 
+/// Updates `state` with `now`, ignoring transient [`PowerSource::Unknown`]
+/// readings so a single failed powerd IPC poll cannot drop an `AC → Battery`
+/// or `Battery → AC` transition.
+pub fn advance(state: &mut PowerSource, now: PowerSource) -> Option<(PowerSource, PowerSource)> {
+    if now == PowerSource::Unknown {
+        return None;
+    }
+    let prev = *state;
+    *state = now;
+    (prev != now).then_some((prev, now))
+}
+
 /// Returns `true` on an AC → Battery transition (power adapter unplugged).
 pub fn unplugged(prev: PowerSource, now: PowerSource) -> bool {
     prev == PowerSource::Ac && now == PowerSource::Battery

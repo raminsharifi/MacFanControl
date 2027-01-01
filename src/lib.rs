@@ -6,6 +6,7 @@
 pub mod control;
 pub mod curve;
 pub mod fan;
+pub mod hardware;
 pub mod power;
 pub mod smc;
 pub mod temps;

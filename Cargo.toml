@@ -15,6 +15,7 @@ strip = true
 default = ["tui"]
 tui = ["dep:ratatui"]
 menubar = []
+daemon = []
 
 [[bin]]
 name = "macfan"
@@ -24,3 +25,8 @@ required-features = ["tui"]
 name = "macfan-menubar"
 path = "src/bin/macfan_menubar.rs"
 required-features = ["menubar"]
+
+[[bin]]
+name = "macfan-daemon"
+path = "src/bin/macfan_daemon.rs"
+required-features = ["daemon"]

@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use macfan::control::{self, Cmd, Controller, Note};
 use macfan::fan::{self, Fan, FanMode};
+use macfan::hardware;
 use macfan::smc::{self, Smc};
 use macfan::temps::Temps;
 
@@ -173,22 +174,6 @@ unsafe fn autorelease_pool_pop(pool: Id) {
     unsafe {
         msg0(pool, sel("drain"));
     }
-}
-
-fn sysctl_str(key: &str) -> Option<String> {
-    Command::new("sysctl")
-        .args(["-n", key])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-fn chip_needs_setpoint_filter(chip: &str) -> bool {
-    let chip = chip.trim();
-    ["Apple M5 Ultra", "Apple M5 Max"]
-        .iter()
-        .any(|c| chip.eq_ignore_ascii_case(c))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1306,11 +1291,8 @@ fn main() {
         }
     };
     let fans = fan::discover(&smc).unwrap_or_default();
-    let mut temps = Temps::discover(&smc);
-    if sysctl_str("machdep.cpu.brand_string").is_some_and(|c| chip_needs_setpoint_filter(&c)) {
-        temps.drop_zone_setpoints();
-    }
-    let model = sysctl_str("hw.model").unwrap_or_else(|| "Mac".into());
+    let temps = hardware::discover_temps(&smc);
+    let model = hardware::model_id();
 
     let has_fans = !fans.is_empty();
     let (slider_min, slider_max, init_val) = initial_slider_range(&fans);
@@ -1755,13 +1737,5 @@ mod tests {
             custom_target_label(&fans[..1], 3350.0),
             "Custom Target: 3350 RPM (3.3K · 50%)"
         );
-    }
-
-    #[test]
-    fn m5_setpoint_filter_gate() {
-        assert!(chip_needs_setpoint_filter("Apple M5 Ultra"));
-        assert!(chip_needs_setpoint_filter("Apple M5 Max"));
-        assert!(!chip_needs_setpoint_filter("Apple M3 Pro"));
-        assert!(!chip_needs_setpoint_filter("Intel(R) Core(TM) i5-8257U CPU @ 1.40GHz"));
     }
 }
